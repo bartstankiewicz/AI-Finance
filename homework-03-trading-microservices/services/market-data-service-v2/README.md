@@ -71,13 +71,20 @@ Brak znacznika czasu u dostawcy → `timestamp = received_at`.
 
 ## Subskrypcje ([app/scheduling/subscriptions.py](app/scheduling/subscriptions.py))
 
+- Benchmark (`BENCHMARK`): stała subskrypcja rynku dla alpha/beta książek (pricing), ustawiana raz przy starcie
+  (`subscribe_benchmark` w `main.py`), niezależna od watchlisty i trade'ów. Domyślnie `FINNHUB` / `EQUITY` / `SPY`
+  (env `BENCHMARK_SOURCE` / `BENCHMARK_ASSET_CLASS` / `BENCHMARK_SYMBOL`): indeks S&P 500 jest płatny u wszystkich
+  dostawców (Finnhub `^GSPC`, Twelve Data `SPX`, Alpha Vantage), więc proxy to ETF `SPY` (te same zwroty, bez dywidend);
+  Finnhub ma największy darmowy limit (60/min, bez limitu dziennego → tick co `POLL_MIN_INTERVAL` w godzinach sesji US).
+  Źródło wyłączone (brak klucza) → `benchmark_disabled` (WARNING) i brak benchmarku w pricingu (`missing_benchmark`).
+
 - `Watchlist` (`WATCHLIST`): lista symboli z UI. Jak watchlista w blotterze – właścicielem jest przeglądarka (localStorage),
   serwis trzyma ją tylko w pamięci; frontend robi `PUT /market-data/watchlist` z całą listą po starcie i po reconnect SSE.
-  Walidacja: max `MAX_WATCHLIST_SIZE`, wymagane `asset_class` + `symbol` (nazwy klas jak w tickach: `FOREX`, nie `FX`),
+  Walidacja: max `MAX_WATCHLIST_SIZE`, wymagane `asset_class` + `symbol` (wspólne nazwy klas w całym systemie: `FX`, `BOND`, itd.),
   wymagane `source`; niepoprawne źródło / brak klucza / nieobsługiwany symbol → `400`.
 - `ActiveTradesFeed` (`TRADES`): co `ACTIVE_TRADES_INTERVAL` (30 s), dla każdego źródła
-  `GET ACTIVE_TRADES_URL&market_data_source=<SOURCE>` (blotter); liczba aktywnych trade'ów per symbol = liczba subskrybentów
-  (nazwy trade'ów `FX`/`BOND` mapowane na `FOREX`/`FIXED_INCOME`). Trade'y bez `market_data_source` nie są kwotowane.
+  `GET ACTIVE_TRADES_URL&market_data_source=<SOURCE>` (blotter); liczba aktywnych trade'ów per symbol = liczba subskrybentów.
+  Trade'y bez `market_data_source` nie są kwotowane.
   Błąd blottera → zostają poprzednie liczniki źródła (ciągłość PnL). Symbole, których źródło nie obsługuje → `trades_feed.unsupported`.
 
 ## API (port 8001, zastępuje v1 w `docker-compose.yml`)
@@ -104,6 +111,9 @@ Brak znacznika czasu u dostawcy → `timestamp = received_at`.
 - Konsumenci SSE (pricing, trade-generation) mają `STREAM_URL=.../market-data/stream`. Pricing wycenia trade z ticka
   `(trade.market_data_source, symbol)`; trade-generation używa tylko ticków `GENERATED` (symulator v1 jako backup).
 
+- Trade ticket nie ma własnego endpointu w market-data: `trade-generation-service` wysyła jednorazowe `POST /market-data/watchlist/check`
+  dla 3 dostawców (bez modyfikowania watchlisty), a opublikowane ticki trafiają przez `/market-data/stream` do `trade-generation-service` i frontendu.
+
 - Persystencja ([app/persistence/repositories.py](app/persistence/repositories.py), `MarketDataRepository`): każdy tick
   trafia do bufora (`TICK_BUFFER_SIZE`, przy awarii DB najstarsze wypadają), wątek `db-push` co `DB_PUSH_INTERVAL` (10 s)
   zapisuje go do `MarketDataSpotPrices` + `MarketDataSnapshots` (te same tabele co v1, `source` = dostawca); błąd → `DB_PUSH_ERROR`
@@ -111,8 +121,9 @@ Brak znacznika czasu u dostawcy → `timestamp = received_at`.
 - Ciągłość po restarcie: `event_id` = `max(event_id)` z `MarketDataSpotPrices`/`MarketDataCurves` (v1 i v2) + 1, dalej +1 na tick.
   Ostatnie `HISTORY_SIZE` ticków per (źródło, asset class, symbol) źródeł v2 jest wczytywane z DB (`SseHub.restore`) – replay
   w `/market-data/stream` daje pricingowi ceny od razu, bez czekania na kolejny poll (Alpha Vantage: nawet ~2 h).
-- Jeszcze brak (v1 to miał): symulowane `ACME`/`GOVT`/`OIL`/`S&P500` oraz krzywe `USD_YIELD`/`USD_DISCOUNT` w formacie v1 –
-  wycena obligacji, opcji, FX i IRS w pricing nie działa, dopóki v2 tego nie dostarczy (krzywe v2 mają inne nazwy, niżej).
+- Jeszcze brak (v1 to miał): symulowane `ACME`/`GOVT`/`OIL` (benchmark `S&P500` zastąpiony realnym `FINNHUB:SPY`) oraz krzywe `USD_YIELD`/`USD_DISCOUNT` w formacie v1 –
+  wycena obligacji, opcji i FX w pricing nie działa, dopóki v2 tego nie dostarczy (krzywe v2 mają inne nazwy, niżej).
+  IRS (USD, EUR) wyceniany jest już z punktów v2 (`USD_TREASURY`, `EUR_YIELD`), bez krzywych v1.
 
 ## Krzywe i stopy referencyjne – podejście punktowe (ECB, FRED, NBP)
 
@@ -146,17 +157,17 @@ Zapis do istniejącej tabeli `MarketDataCurves` (bez migracji, pełna kompatybil
 
 Dane dzienne (nie cena transakcyjna) do `MarketDataCurves`. Stopy i punkty krzywych ECB/FRED/NBP pollują schedulery
 krzywych (sekcja wyżej); pozostałe klasy (`request(symbol)` → surowy payload, ten sam `BaseProvider`, globalny throttle) nie są podpięte.
-Wyjątki: `NBPForexProvider` (źródło `NBP`, tylko `FOREX` `XXX/PLN`) oraz `ECBForexProvider` (źródło `ECB`, tylko `FOREX` `EUR/XXX`)
+Wyjątki: `NBPForexProvider` (źródło `NBP`, tylko `FX` `XXX/PLN`) oraz `ECBForexProvider` (źródło `ECB`, tylko `FX` `EUR/XXX`)
 są podpięte w `PollingScheduler` (watchlista Market Data, bez klucza – `enabled` sprawdza klucz tylko gdy `REQUIRES_API_KEY`);
 HTTP 404 (NBP „Brak danych”, ECB „No results found”) → `NO_DATA`.
 Kursy referencyjne zmieniają się raz na dzień roboczy, więc symbol szybko przechodzi w `market_closed` (sprawdzany co 30 min).
 
 | Klasa | Klasyfikacja | Symbol | Endpoint |
 |---|---|---|---|
-| `NBPForexProvider` / `NBPForexBidAskProvider` | `ASSET_CLASS: FOREX` | `XXX/PLN` | `/exchangerates/rates/A\|C/{code}/last/1/` (mid / bid-ask) |
+| `NBPForexProvider` / `NBPForexBidAskProvider` | `ASSET_CLASS: FX` | `XXX/PLN` | `/exchangerates/rates/A\|C/{code}/last/1/` (mid / bid-ask) |
 | `NBPForexTableProvider` | `DATA_TYPE: FOREX_TABLE` | `A` / `B` / `C` | `/exchangerates/tables/{t}/` – wszystkie pary PLN jednym zapytaniem |
 | `NBPReferenceRateProvider` | `DATA_TYPE: SHORT_RATE` | `REFERENCE_RATE` | `https://static.nbp.pl/dane/stopy/stopy_procentowe.xml` (XML, poza api.nbp.pl) → `{rate, effective_date, publication_date}`, `rate` dziesiętnie (3,75% → `0.0375`) |
-| `ECBForexProvider` | `ASSET_CLASS: FOREX` | `EUR/XXX` | `EXR/D.XXX.EUR.SP00.A` |
+| `ECBForexProvider` | `ASSET_CLASS: FX` | `EUR/XXX` | `EXR/D.XXX.EUR.SP00.A` |
 | `ECBYieldCurveProvider` | `DATA_TYPE: YIELD_CURVE` | tenor (`3M` … `30Y`) | `YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_<tenor>` – punkt krzywej spot / zero-coupon (Svensson) |
 | `ECBShortRateProvider` | `DATA_TYPE: SHORT_RATE` | `ESTR` | `EST/B.EU000A2X2A25.WT` |
 | `FREDTreasuryYieldProvider` | `DATA_TYPE: YIELD_CURVE` | `DGS1MO` … `DGS30` (`SERIES` tenor → seria) | `/series/observations` – par yields CMT w %, 1 seria = 1 zapytanie |

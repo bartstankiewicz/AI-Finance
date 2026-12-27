@@ -48,6 +48,12 @@ const ICONS = {
     </>
   ),
   tradeGeneration: <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />,
+  tradingTicket: (
+    <>
+      <path d="M4 4h16v5a2 2 0 0 0 0 4v7H4v-7a2 2 0 0 0 0-4z" />
+      <path d="M9 9h6M9 13h6M9 17h3" />
+    </>
+  ),
   tradeAction: (
     <>
       <path d="M17 3l4 4-4 4" />
@@ -63,6 +69,7 @@ const ICONS = {
     </>
   ),
   monitoring: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
+  filter: <path d="M3 4h18l-7 8.5V19l-4 2v-8.5z" />,
 }
 
 export default function Icon({ name, size = 18 }) {

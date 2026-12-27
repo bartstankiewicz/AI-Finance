@@ -11,6 +11,7 @@ class ActionResult(NamedTuple):
     outcome: str
     message: Optional[str] = None
     symbol: Optional[str] = None  # resolved from DB when the payload doesn't carry it (CLOSE_TRADE)
+    trade_id: Optional[str] = None  # set by OPEN_TRADE once inserted
 
 
 class TradeActionProcessor:
@@ -42,6 +43,7 @@ class TradeActionProcessor:
             processing_ms=(finished_at - started_at) * 1000,
             message=result.message,
             symbol=result.symbol,
+            trade_id=result.trade_id,
         )
 
     def process_action(self, action):
@@ -63,9 +65,10 @@ class TradeActionProcessor:
         except ValueError as e:
             return ActionResult("REJECTED", str(e))  # already audited as TRADE_REJECTED by validation
 
-        if self.repository.add_trade(action) is None:
+        trade_id = self.repository.add_trade(action)
+        if trade_id is None:
             return ActionResult("DUPLICATE")
-        return ActionResult("OPENED")
+        return ActionResult("OPENED", trade_id=str(trade_id))
 
     def close_trade(self, action):
         """Validate and update an existing trade in the repository"""

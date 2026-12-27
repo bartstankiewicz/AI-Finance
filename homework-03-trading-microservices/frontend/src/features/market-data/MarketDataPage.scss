@@ -26,6 +26,7 @@
   &__actions {
     display: flex;
     gap: $gap;
+    margin-left: auto;
   }
 }
 
@@ -39,7 +40,7 @@
 
   th,
   td {
-    padding: 10px clamp(8px, 1vw, 16px);
+    padding: 5px clamp(8px, 1vw, 16px);
     overflow: hidden;
     text-overflow: ellipsis;
 
@@ -58,4 +59,9 @@
   flex-wrap: wrap;
   align-items: center;
   gap: $gap;
+}
+
+.bond-tenor-select {
+  min-width: 4.5rem;
+  padding: 4px 8px;
 }

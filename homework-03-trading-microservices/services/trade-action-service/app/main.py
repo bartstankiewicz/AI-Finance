@@ -30,7 +30,7 @@ if __name__ == '__main__':
     stop = threading.Event()
     trade_queue = TradeActionQueue()
     repository = TradeActionRepository()
-    validation = TradeActionValidation()
+    validation = TradeActionValidation(repository)
     stats = ProcessingStats()
     processor = TradeActionProcessor(validation, trade_queue, repository, stats)
 

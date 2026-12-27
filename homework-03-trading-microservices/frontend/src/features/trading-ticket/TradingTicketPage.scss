@@ -1,0 +1,21 @@
+@use '../../styles/variables' as *;
+
+.trading-ticket {
+  align-items: start;
+
+  &__readonly {
+    background: $color-surface-2;
+    color: $color-muted;
+    cursor: default;
+  }
+
+  .quote-cell--selected {
+    background: color-mix(in srgb, #{$color-accent} 18%, transparent);
+    font-weight: 600;
+  }
+
+  .quote-cell--use {
+    width: 1%;
+    white-space: nowrap;
+  }
+}

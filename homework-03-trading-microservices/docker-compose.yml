@@ -144,6 +144,7 @@ services:
     volumes: *service-logs
     environment:
       - STREAM_URL=http://market-data-service:8001/market-data/stream
+      - MARKET_DATA_URL=http://market-data-service:8001
       - GET_BOOKS_URL=http://books-service:8004/books
       - GET_ACTIVE_TRADES_URL=http://blotter-service:8006/trades?status=ACTIVE&limit=20
       - TRADE_ACTION_URL=http://trade-action-service:8008/trade-actions

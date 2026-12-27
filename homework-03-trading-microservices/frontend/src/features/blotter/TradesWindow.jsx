@@ -6,7 +6,7 @@ import PopupWindow from '../../components/PopupWindow.jsx'
 import QueryNotice from '../../components/QueryNotice.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
-import TableFilters, { NoMatches } from '../../components/TableFilters.jsx'
+import { NoMatches } from '../../components/TableFilters.jsx'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
 import usePersistentState from '../../hooks/usePersistentState.js'
 import usePolling from '../../hooks/usePolling.js'
@@ -253,6 +253,7 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
     view.setFilters(next)
     setPage(1)
   }
+  const setFilter = (key, value) => setFilters({ ...view.filters, [key]: value })
 
   // Clamp, because a refresh can shrink the list below the current page
   const current = Math.min(page, pageCountOf(view.rows.length, pageSize))
@@ -268,7 +269,6 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
         impact="Fair value and PnL are NOT updating – highlighted values are the last known ones"
       />
       <div className="trades-window__toolbar">
-        <TableFilters columns={layout.columns} filters={view.filters} onChange={setFilters} />
         <label className="trades-window__control">
           Rows per page
           <select
@@ -294,7 +294,9 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
         rows={pageRows}
         rowKey="trade_id"
         sort={view.sort}
-        onSort={view.toggleSort}
+        onSortChange={view.setSort}
+        filters={view.filters}
+        onFilterChange={setFilter}
         onMoveColumn={layout.move}
         loading={trades.loading}
         footer={

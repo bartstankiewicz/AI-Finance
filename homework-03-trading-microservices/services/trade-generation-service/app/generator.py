@@ -74,6 +74,17 @@ class FixedIncomeTradeGenerator(TradeGenerator):
     asset_class = "BOND"
     symbol = "GOVT"
     price_field = "face_value"
+    maturity_years = 5
+    coupon_rate = 0.05
+
+    def _instrument_fields(self, price: float) -> dict:
+        return {
+            "symbol": self.symbol,
+            "instrument_id": self.symbol,
+            "maturity_years": self.maturity_years,
+            "coupon_rate": self.coupon_rate,
+            "face_value": price,
+        }
 
 
 class ForexTradeGenerator(TradeGenerator):

@@ -1,4 +1,6 @@
-import { memo } from 'react'
+import { memo, useCallback, useState } from 'react'
+import ColumnMenu from './ColumnMenu.jsx'
+import Icon from './Icon.jsx'
 import './DataTable.scss'
 
 // column: { key, label, format?(value), render?(row) } - render wins, used for buttons/links
@@ -27,7 +29,16 @@ const DataRow = memo(function DataRow({ row, columns }) {
 // col.className styles cells (e.g. stale values); emptyMessage replaces "No data" (e.g. no filter matches).
 // footer: rendered under the rows inside the table frame, e.g. <Pagination />
 // onMoveColumn(key, targetKey) (from useColumnLayout) enables header drag & drop; col.pinned headers stay put
-export default function DataTable({ columns, rows, rowKey, sort, onSort, loading = false, emptyMessage = 'No data', footer, onMoveColumn, compact = false }) {
+// onSortChange(sort) / onFilterChange(key, value) + filters switch header clicks to a per-column menu (ColumnMenu)
+export default function DataTable({
+  columns, rows, rowKey, sort, onSort, loading = false, emptyMessage = 'No data', footer, onMoveColumn, compact = false,
+  filters, onFilterChange, onSortChange,
+}) {
+  const [menu, setMenu] = useState(null) // { key, anchor: header button }
+  const closeMenu = useCallback(() => setMenu(null), [])
+  const hasMenu = (col) => (col.sortable && onSortChange) || (col.filter && onFilterChange)
+  const menuCol = menu && columns.find((col) => col.key === menu.key)
+
   const dragProps = (col) =>
     onMoveColumn && !col.pinned
       ? {
@@ -44,8 +55,38 @@ export default function DataTable({ columns, rows, rowKey, sort, onSort, loading
 
   const header = (col) => {
     const props = { className: cellClass(col), ...dragProps(col) }
-    if (!col.sortable || !onSort) return <th key={col.key} {...props}>{col.label}</th>
     const dir = sort?.key === col.key ? sort.dir : null
+    if (hasMenu(col)) {
+      const isOpen = menu?.key === col.key
+      const filtered = Boolean(filters?.[col.key])
+      return (
+        <th key={col.key} {...props} aria-sort={dir ? `${dir}ending` : 'none'}>
+          <button
+            className={isOpen ? 'data-table__sort is-open' : 'data-table__sort'}
+            aria-haspopup="dialog"
+            aria-expanded={isOpen}
+            title="Sort and filter"
+            onClick={(e) => {
+              const anchor = e.currentTarget
+              setMenu((current) => (current?.key === col.key ? null : { key: col.key, anchor }))
+            }}
+          >
+            {col.label}
+            {filtered && (
+              <span className="data-table__filter-icon" title={`Filtered: ${filters[col.key]}`}>
+                <Icon name="filter" size={12} />
+              </span>
+            )}
+            {col.sortable && (
+              <span className={dir ? 'data-table__sort-icon is-active' : 'data-table__sort-icon'}>
+                {SORT_ICONS[dir] ?? '↕'}
+              </span>
+            )}
+          </button>
+        </th>
+      )
+    }
+    if (!col.sortable || !onSort) return <th key={col.key} {...props}>{col.label}</th>
     return (
       <th key={col.key} {...props} aria-sort={dir ? `${dir}ending` : 'none'}>
         <button className="data-table__sort" onClick={() => onSort(col.key)}>
@@ -76,6 +117,17 @@ export default function DataTable({ columns, rows, rowKey, sort, onSort, loading
         </table>
       </div>
       {footer && <div className="data-table__footer">{footer}</div>}
+      {menuCol && (
+        <ColumnMenu
+          col={menuCol}
+          anchor={menu.anchor}
+          sort={sort}
+          filter={filters?.[menuCol.key]}
+          onSortChange={onSortChange}
+          onFilterChange={onFilterChange}
+          onClose={closeMenu}
+        />
+      )}
     </div>
   )
 }

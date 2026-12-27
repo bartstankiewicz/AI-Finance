@@ -29,13 +29,19 @@ TRADE_COLUMNS = (
     Trades.notional,
     Trades.fixed_rate,
     Trades.maturity_years,
+    Trades.coupon_rate,
+    Trades.face_value,
     Trades.payments_per_year,
     Trades.direction,
     Trades.trade_date,
     Trades.underlying_symbol,
     Trades.option_type,
     Trades.strike,
+    Trades.volatility,
     Trades.market_data_source,
+    Trades.expiry_date,
+    Trades.dividend_yield,
+    Trades.contract_size,
 )
 
 ACTIVE = (Trades.status == "ACTIVE",)
@@ -205,6 +211,8 @@ class Persistence:
             "close_price": optional_float(row.close_price),
             "notional": optional_float(row.notional),
             "fixed_rate": optional_float(row.fixed_rate),
+            "coupon_rate": optional_float(row.coupon_rate),
+            "face_value": optional_float(row.face_value),
             "maturity_years": optional_float(row.maturity_years),
             "payments_per_year": int(row.payments_per_year) if row.payments_per_year is not None else None,
             "direction": row.direction,
@@ -212,7 +220,11 @@ class Persistence:
             "underlying_symbol": row.underlying_symbol,
             "option_type": row.option_type,
             "strike": optional_float(row.strike),
+            "volatility": optional_float(row.volatility),
             "market_data_source": row.market_data_source,
+            "expiry_date": row.expiry_date,
+            "dividend_yield": optional_float(row.dividend_yield),
+            "contract_size": optional_float(row.contract_size),
         }
 
     def _query_trades(self, conditions):

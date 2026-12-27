@@ -18,7 +18,7 @@ from api.routes_streams import register_stream_routes
 from config import DB_PUSH_INTERVAL, HISTORY_SIZE, HOST, PORT, SERVICE_NAME
 from persistence.repositories import MarketDataRepository
 from scheduling.polling_scheduler import CurvePollingScheduler, PollingScheduler
-from scheduling.subscriptions import ActiveTradesFeed, Watchlist
+from scheduling.subscriptions import ActiveTradesFeed, Watchlist, subscribe_benchmark
 from streaming.sse_hub import SseHub
 
 log = structlog.get_logger()
@@ -54,6 +54,7 @@ if __name__ == '__main__':
     curve_scheduler.seed(restored_curves)
     watchlist = Watchlist(scheduler)
     trades_feed = ActiveTradesFeed(scheduler)
+    subscribe_benchmark(scheduler)
 
     app = Bottle()
     register_health_routes(app, hub, scheduler, trades_feed)

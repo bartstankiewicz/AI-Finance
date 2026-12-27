@@ -6,14 +6,15 @@ A subclass sets asset_class and implements quote(): the pricing model of its ass
 Hooks market_data_key / get_market_data / unrealized_pnl let a model price from data other than a tick (IRS: curve).
 """
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import math
+import threading
 from typing import NamedTuple
 
 import structlog
 from sqlalchemy.exc import SQLAlchemyError
 
-from config import DEFAULT_MARKET_DATA_SOURCE
+from config import DEFAULT_MARKET_DATA_SOURCE, FUTURES_RISK_FREE_RATE, OPTION_DIVIDEND_YIELD, OPTION_VOLATILITY
 
 
 class Quote(NamedTuple):
@@ -86,12 +87,16 @@ class PnLService(ABC):
             realized_pnl = self.calculate_pnl(trade, close_price)
             yield self._valuation(trade, close_price * trade["quantity"], realized_pnl=realized_pnl)
 
+    def trade_multiplier(self, trade):
+        return self.multiplier
+
     def calculate_pnl(self, trade, reference_price):
         """PnL between a reference price and the trade price (unrealized: market price, realized: close_price)"""
+        multiplier = self.trade_multiplier(trade)
         if trade["side"] == "BUY":
-            pnl = (reference_price - trade["trade_price"]) * trade["quantity"] * self.multiplier
+            pnl = (reference_price - trade["trade_price"]) * trade["quantity"] * multiplier
         else:
-            pnl = (trade["trade_price"] - reference_price) * trade["quantity"] * self.multiplier
+            pnl = (trade["trade_price"] - reference_price) * trade["quantity"] * multiplier
         return round(pnl, 2)
 
     @staticmethod
@@ -112,18 +117,15 @@ class PnLService(ABC):
         return None
 
     @staticmethod
+    def tenor_to_years(tenor):
+        """'3M' -> 0.25, '10Y' -> 10.0"""
+        units = {"D": 1 / 365, "W": 1 / 52, "M": 1 / 12, "Y": 1.0}
+        return float(tenor[:-1]) * units[tenor[-1].upper()]
+
+    @staticmethod
     def curve_points(curve):
         """Curve event (year_fractions, rates) -> points for interpolate_rate"""
         return [{"tenor_years": tenor, "rate": rate} for tenor, rate in zip(curve["year_fractions"], curve["rates"])]
-
-    @classmethod
-    def discount_factor(cls, curve, t):
-        """DF linearly interpolated on a discount curve with D(0) = 1; no extrapolation"""
-        curve_points = [{"tenor_years": 0.0, "rate": 1.0}] + cls.curve_points(curve)
-        df = cls.interpolate_rate(curve_points, t)
-        if df is None:
-            raise ValueError(f"t={t} outside curve {curve['curve_name']} range [0, {curve_points[-1]['tenor_years']}]")
-        return df
 
     def _with_market_data(self, trades):
         """Trades paired with their market data; each key is read once per cycle, trades without data are skipped"""
@@ -174,20 +176,55 @@ class EquityPnLService(PnLService):
 
 class FixedIncomePnLService(PnLService):
     asset_class = "BOND"
-    coupon_rate = 0.05
-    maturity_years = 5
+    BOND_CURVES = {
+        ("ECB", "EUR"): "EUR_YIELD",
+        ("FRED", "USD"): "USD_TREASURY",
+    }
 
-    def quote(self, tick, trade):
-        face_value = tick.get("face_value")
-        pv = self.calculate_pv(face_value, self.coupon_rate, tick.get("yield"), self.maturity_years)
+    def market_data_key(self, trade):
+        source = self.trade_source(trade)
+        if (source, trade["trade_currency"]) in self.BOND_CURVES:
+            return source, trade["trade_currency"]
+        return source, trade["symbol"]
+
+    def get_market_data(self, key):
+        if key in self.BOND_CURVES:
+            points = self.valuation_engine.get_curve_points(self.BOND_CURVES[key])
+            return {"curve_points": points} if points else None
+        return super().get_market_data(key)
+
+    def quote(self, market_data, trade):
+        coupon_rate = trade.get("coupon_rate")
+        maturity_years = trade.get("maturity_years")
+        face_value = trade.get("face_value")
+        if coupon_rate is None or maturity_years is None or face_value is None:
+            raise ValueError("Bond trade missing coupon_rate, maturity_years or face_value")
+        years = int(round(maturity_years))
+        if years <= 0:
+            raise ValueError(f"Invalid bond maturity_years: {maturity_years!r}")
+
+        if "curve_points" in market_data:
+            points = sorted(
+                ({"tenor_years": self.tenor_to_years(tenor), "rate": point.get("rate")}
+                 for tenor, point in market_data["curve_points"].items() if point.get("rate") is not None),
+                key=lambda p: p["tenor_years"],
+            )
+            yield_rates = [self.interpolate_rate(points, year) for year in range(1, years + 1)]
+            if None in yield_rates:
+                raise ValueError(f"Maturity {years}Y outside the yield curve range")
+        else:
+            yield_rates = [market_data.get("yield")] * years
+
+        pv = self.calculate_pv(face_value, coupon_rate, yield_rates)
         return Quote(pv * trade["quantity"], pv)
 
     @staticmethod
-    def calculate_pv(face_value, coupon_rate, yield_rate, maturity_years):
-        """Present value of the bond cash flows: annual coupons plus face value repaid at maturity"""
+    def calculate_pv(face_value, coupon_rate, yield_rates):
+        """PV of annual coupons plus face value at maturity; yield_rates[t-1] discounts the year-t cash flow"""
         annual_coupon = face_value * coupon_rate
+        maturity_years = len(yield_rates)
         pv = 0.0
-        for year in range(1, maturity_years + 1):
+        for year, yield_rate in enumerate(yield_rates, start=1):
             cash_flow = annual_coupon
             if year == maturity_years:
                 cash_flow += face_value
@@ -275,42 +312,80 @@ class CommodityPnLService(PnLService):
 
 
 class FuturesPnLService(PnLService):
+    """Equity futures, cost of carry: F = S * (1 + (r - q) * T); storage cost and convenience yield are 0 for equity.
+    S = mid of the underlying tick (trade symbol = underlying), r = FUTURES_RISK_FREE_RATE,
+    q / expiry_date from the trade, T = days to expiry / 365 (F = S at and after expiry).
+    """
     asset_class = "FUTURES"
 
     def quote(self, tick, trade):
-        futures_price = tick.get("futures_price")
-        fair_value = futures_price * self.multiplier * trade["quantity"]
-        return Quote(fair_value, futures_price)
+        if trade["expiry_date"] is None or trade["dividend_yield"] is None:
+            raise ValueError("Futures trade missing expiry_date or dividend_yield")
+        spot = tick.get("mid") or tick.get("last")
+        futures_price = self.cost_of_carry_price(
+            spot, FUTURES_RISK_FREE_RATE, trade["dividend_yield"], self.time_to_expiry(trade["expiry_date"]))
+        return Quote(futures_price * self.multiplier * trade["quantity"], futures_price)
+
+    @staticmethod
+    def time_to_expiry(expiry_date):
+        days = (expiry_date - datetime.now(timezone.utc).date()).days
+        return max(days / 365.0, 0.0)
+
+    @staticmethod
+    def cost_of_carry_price(spot, risk_free_rate, dividend_yield, time_years):
+        """Same formula as trade-generation calculate_futures_price and frontend calculateFuturesPrice"""
+        return spot * (1 + (risk_free_rate - dividend_yield) * time_years)
 
 
 class OptionsPnLService(PnLService):
-    """European option, Black-Scholes with continuous dividend yield.
-    Market data per option symbol (e.g. ACME_EU_OPTION): option tick (volatility, dividend_yield),
-    underlying tick (spot = mid), USD_YIELD curve (r = zero yield at T).
-    Time to expiry = maturity_years - years elapsed since trade_date; at/after expiry value = intrinsic.
-    trade_price is the premium paid per unit, so unrealized PnL = (model price - premium) * qty.
+    """European equity option, Black-Scholes with continuous dividend yield.
+    Live providers (v2): underlying tick by trade.symbol (spot = mid/last), official CURVE_POINT curve by currency
+    (USD -> USD_TREASURY, EUR -> EUR_YIELD, PLN -> PLN_REFERENCE_RATE), volatility & dividend_yield from trade
+    (fallback to OPTION_VOLATILITY / OPTION_DIVIDEND_YIELD constants), T from expiry_date (fallback: maturity_years).
+    Simulated v1 (GENERATED): option tick (<SYM>_EU_OPTION), underlying tick, USD_YIELD curve.
+    trade_price is the premium paid/received per unit, so unrealized PnL = (model price - premium) * qty (BUY).
     """
     asset_class = "EUROPEAN_OPTION"
     curve_name = "USD_YIELD"
+    OPTION_CURVES = {
+        "USD": "USD_TREASURY",
+        "EUR": "EUR_YIELD",
+        "PLN": "PLN_REFERENCE_RATE",
+    }
     seconds_per_year = 365.0 * 24 * 3600
 
     def market_data_key(self, trade):
-        return self.trade_source(trade), trade["symbol"], trade["underlying_symbol"]
+        source = self.trade_source(trade)
+        if source == DEFAULT_MARKET_DATA_SOURCE:
+            return source, trade["symbol"], trade["underlying_symbol"]
+        return source, trade["symbol"], trade["trade_currency"]
 
     def get_market_data(self, key):
-        source, symbol, underlying_symbol = key
-        option_tick = self.valuation_engine.get_current_tick(symbol, source)
-        if not option_tick:
+        source, symbol, third = key
+        if source == DEFAULT_MARKET_DATA_SOURCE:
+            underlying_symbol = third
+            option_tick = self.valuation_engine.get_current_tick(symbol, source)
+            if not option_tick:
+                return None
+            if option_tick.get("underlying_symbol") != underlying_symbol:
+                self.log.warning("option_underlying_mismatch", symbol=symbol, trade_underlying=underlying_symbol,
+                                 tick_underlying=option_tick.get("underlying_symbol"))
+                return None
+            underlying = self.valuation_engine.get_current_tick(underlying_symbol, source)
+            curve = self.valuation_engine.get_curve(self.curve_name)
+            if not (underlying and curve):
+                return None
+            return {"option": option_tick, "underlying": underlying, "curve": curve}
+
+        currency = third
+        curve_name = self.OPTION_CURVES.get(currency)
+        if not curve_name:
             return None
-        if option_tick.get("underlying_symbol") != underlying_symbol:
-            self.log.warning("option_underlying_mismatch", symbol=symbol, trade_underlying=underlying_symbol,
-                             tick_underlying=option_tick.get("underlying_symbol"))
+        underlying = self.valuation_engine.get_current_tick(symbol, source)
+        points = self.valuation_engine.get_curve_points(curve_name)
+        if not (underlying and points):
             return None
-        underlying = self.valuation_engine.get_current_tick(underlying_symbol, source)
-        curve = self.valuation_engine.get_curve(self.curve_name)
-        if not (underlying and curve):
-            return None
-        return {"option": option_tick, "underlying": underlying, "curve": curve}
+        return {"underlying": underlying, "curve_points": points, "curve_name": curve_name}
 
     def iter_closed(self):
         """Realized PnL at the model price on settlement (one cycle after close); close_price is not used.
@@ -323,18 +398,28 @@ class OptionsPnLService(PnLService):
                 realized_pnl = self.calculate_pnl(trade, quote.reference_price)
                 yield self._valuation(trade, quote.fair_value, realized_pnl=realized_pnl)
 
+    def trade_multiplier(self, trade):
+        return trade.get("contract_size") or self.multiplier
+
     def quote(self, market_data, trade):
-        option_tick = market_data["option"]
         time_years = self.time_to_expiry(trade)
-        rate = self.risk_free_rate(market_data["curve"], time_years)
+        spot = market_data["underlying"].get("mid") or market_data["underlying"].get("last")
+        if "curve_points" in market_data:
+            rate = self.risk_free_rate_from_points(market_data["curve_points"], time_years, market_data["curve_name"])
+            volatility = trade["volatility"] if trade.get("volatility") is not None else OPTION_VOLATILITY
+            dividend_yield = trade["dividend_yield"] if trade.get("dividend_yield") is not None else OPTION_DIVIDEND_YIELD
+        else:
+            option_tick = market_data["option"]
+            rate = self.risk_free_rate(market_data["curve"], time_years)
+            volatility = option_tick["volatility"]
+            dividend_yield = option_tick.get("dividend_yield", 0.0)
         price = self.black_scholes_price(
-            trade["option_type"], market_data["underlying"]["mid"], trade["strike"], time_years, rate,
-            option_tick["volatility"], option_tick.get("dividend_yield", 0.0),
+            trade["option_type"], spot, trade["strike"], time_years, rate, volatility, dividend_yield,
         )
-        return Quote(price * trade["quantity"], price)
+        return Quote(price * trade["quantity"] * self.trade_multiplier(trade), price)
 
     def risk_free_rate(self, curve, t):
-        """Zero yield at t from USD_YIELD, flat before the first tenor (1Y)"""
+        """Zero yield at t from USD_YIELD (v1), flat before the first tenor (1Y)"""
         curve_points = self.curve_points(curve)
         if t <= curve_points[0]["tenor_years"]:
             zero_yield = curve_points[0]["rate"]
@@ -344,7 +429,27 @@ class OptionsPnLService(PnLService):
             raise ValueError(f"t={t} outside curve {curve['curve_name']} range")
         return math.log(1 + zero_yield)
 
+    def risk_free_rate_from_points(self, raw_points, t, curve_name):
+        """Zero yield at t from CURVE_POINT cache (v2), flat before the first tenor and for single-point curves (e.g. PLN 1D)"""
+        points = sorted(
+            ({"tenor_years": self.tenor_to_years(tenor), "rate": point.get("rate")}
+             for tenor, point in raw_points.items() if point.get("rate") is not None),
+            key=lambda p: p["tenor_years"],
+        )
+        if not points:
+            raise ValueError(f"No usable points on curve {curve_name}")
+        if len(points) == 1 or t <= points[0]["tenor_years"]:
+            zero_yield = points[0]["rate"]
+        else:
+            zero_yield = self.interpolate_rate(points, t)
+        if zero_yield is None:
+            raise ValueError(f"t={t} outside curve {curve_name} range")
+        return math.log(1 + zero_yield)
+
     def time_to_expiry(self, trade):
+        if trade.get("expiry_date") is not None:
+            days = (trade["expiry_date"] - datetime.now(timezone.utc).date()).days
+            return max(days / 365.0, 0.0)
         elapsed = (datetime.now(timezone.utc) - trade["trade_date"]).total_seconds() / self.seconds_per_year
         return max(trade["maturity_years"] - elapsed, 0.0)
 
@@ -354,10 +459,14 @@ class OptionsPnLService(PnLService):
 
     @classmethod
     def black_scholes_price(cls, option_type, spot, strike, time_years, rate, volatility, dividend_yield=0.0):
-        """Price per unit (the only Black-Scholes implementation in the system)"""
+        """Price per unit (same formula as trade-generation calculate_black_scholes_price and frontend)"""
+        if spot is None or strike is None or spot <= 0 or strike <= 0:
+            raise ValueError(f"spot and strike must be positive, got spot={spot!r}, strike={strike!r}")
         if time_years <= 0:
             intrinsic = spot - strike if option_type == "CALL" else strike - spot
             return max(intrinsic, 0.0)
+        if volatility is None or volatility <= 0:
+            raise ValueError(f"volatility must be positive, got {volatility!r}")
         sqrt_t = math.sqrt(time_years)
         d1 = (math.log(spot / strike) + (rate - dividend_yield + 0.5 * volatility ** 2) * time_years) / (volatility * sqrt_t)
         d2 = d1 - volatility * sqrt_t
@@ -371,17 +480,86 @@ class OptionsPnLService(PnLService):
 
 
 class InterestRateSwapPnLService(PnLService):
-    """Simplified IRS: NPV = receive leg PV - pay leg PV (PAY_FIXED: floating - fixed, RECEIVE_FIXED: fixed - floating).
-    Discount factors come from the <trade_currency>_DISCOUNT curve (rates = DFs per year_fraction).
-    No upfront premium is assumed, so unrealized PnL = NPV.
+    """IRS in USD / EUR priced on the official curve of the trade currency: NPV = receive leg PV - pay leg PV
+    (PAY_FIXED: floating - fixed, RECEIVE_FIXED: fixed - floating).
+    Single curve: DFs come from it and the floating leg is projected from it (forward = DF ratio).
+    fixed_rate is annual and each period accrues 1 / payments_per_year (no calendars or day count).
+    Time passes: only payments after now are valued, measured from trade_date. No upfront premium, so unrealized PnL = NPV.
     """
     asset_class = "IRS"
+    # currency -> (CURVE_POINT curve, quoting convention of its rates, provider)
+    CURVES = {
+        "USD": ("USD_TREASURY", "PAR_SEMIANNUAL", "FRED"),   # CMT par yields, bond-equivalent
+        "EUR": ("EUR_YIELD", "ZERO_CONTINUOUS", "ECB"),     # Svensson spot rates, continuous compounding
+    }
+    # Tenors observed this many days before the newest one are dropped (no longer published / failed polls)
+    MAX_AS_OF_LAG_DAYS = 5
+    seconds_per_year = 365.0 * 24 * 3600
+
+    def __init__(self, valuation_engine):
+        super().__init__(valuation_engine)
+        self._curve_cache = {}   # curve_name -> (points signature, curve or None); curves change once a day
+        self._curve_cache_lock = threading.Lock()
 
     def market_data_key(self, trade):
-        return f"{trade['trade_currency']}_DISCOUNT"
+        return trade["trade_currency"]
 
-    def get_market_data(self, curve_name):
-        return self.valuation_engine.get_curve(curve_name)
+    def get_market_data(self, currency):
+        if currency not in self.CURVES:
+            return None
+        curve_name, convention, _ = self.CURVES[currency]
+        points = self.valuation_engine.get_curve_points(curve_name)
+        if not points:
+            return None
+        signature = tuple(sorted((tenor, point.get("as_of_date"), point.get("rate")) for tenor, point in points.items()))
+        with self._curve_cache_lock:
+            cached = self._curve_cache.get(curve_name)
+            if cached is None or cached[0] != signature:
+                cached = (signature, self._build_curve(curve_name, convention, points))
+                self._curve_cache[curve_name] = cached
+            return cached[1]
+
+    def _build_curve(self, curve_name, convention, points):
+        """Zero curve from CURVE_POINT events or None; warnings are logged once per change of the points"""
+        nodes, invalid = [], []
+        for tenor, point in points.items():
+            try:
+                node = {"tenor": tenor, "tenor_years": self.tenor_to_years(tenor), "rate": float(point["rate"]),
+                        "as_of_date": date.fromisoformat(point["as_of_date"])}
+            except (ValueError, KeyError, TypeError, AttributeError):
+                invalid.append(tenor)
+                continue
+            if math.isfinite(node["rate"]):
+                nodes.append(node)
+            else:
+                invalid.append(tenor)
+
+        newest = max((node["as_of_date"] for node in nodes), default=None)
+        stale = [node["tenor"] for node in nodes if (newest - node["as_of_date"]).days > self.MAX_AS_OF_LAG_DAYS]
+        nodes = sorted((node for node in nodes if node["tenor"] not in stale), key=lambda node: node["tenor_years"])
+        if invalid or stale:
+            self.log.warning("curve_points_dropped", curve_name=curve_name, invalid=sorted(invalid), stale=sorted(stale),
+                             newest_as_of=newest.isoformat() if newest else None)
+        if not nodes:
+            self.log.warning("curve_unusable", curve_name=curve_name, error="no usable points")
+            return None
+
+        try:
+            if convention == "PAR_SEMIANNUAL":
+                zero_nodes = self.par_to_zero_nodes(nodes)
+            else:
+                zero_nodes = [{"tenor_years": node["tenor_years"], "rate": node["rate"]} for node in nodes]
+        except ValueError as error:
+            self.log.warning("curve_unusable", curve_name=curve_name, error=str(error))
+            return None
+        self.log.info("curve_built", curve_name=curve_name, as_of_date=newest.isoformat(), nodes=len(zero_nodes))
+        return {"curve_name": curve_name, "as_of_date": newest.isoformat(), "zero_nodes": zero_nodes}
+
+    def _valuation(self, trade, fair_value, unrealized_pnl=0.0, realized_pnl=0.0):
+        """IRS is priced from the curve provider, not from the trade's tick source"""
+        valuation = super()._valuation(trade, fair_value, unrealized_pnl, realized_pnl)
+        valuation["market_data_source"] = self.CURVES[trade["trade_currency"]][2]
+        return valuation
 
     def unrealized_pnl(self, trade, quote):
         return round(quote.fair_value, 2)
@@ -397,15 +575,62 @@ class InterestRateSwapPnLService(PnLService):
                 yield self._valuation(trade, quote.fair_value, realized_pnl=round(quote.fair_value, 2))
 
     def quote(self, curve, trade):
+        if trade["payments_per_year"] <= 0:
+            raise ValueError(f"payments_per_year must be positive, got {trade['payments_per_year']!r}")
+        elapsed_years = max((datetime.now(timezone.utc) - trade["trade_date"]).total_seconds() / self.seconds_per_year, 0.0)
         npv = self.calculate_npv(
             curve, trade["notional"], trade["fixed_rate"], trade["maturity_years"],
-            trade["payments_per_year"], trade["direction"],
+            trade["payments_per_year"], trade["direction"], elapsed_years,
         )
         return Quote(npv, npv)
 
     @classmethod
-    def calculate_npv(cls, curve, notional, fixed_rate, maturity_years, payments_per_year, direction):
-        schedule = cls.build_schedule(curve, maturity_years, payments_per_year)
+    def par_to_zero_nodes(cls, par_nodes):
+        """Continuous zero rates from par yields (bond-equivalent, semiannual coupons).
+        Pillars below 6M are bills (simple interest, DF = 1 / (1 + y t)); from 6M on DFs are bootstrapped on a semiannual
+        grid with par yields linearly interpolated between pillars and flat before the first one.
+        """
+        zero_nodes = []
+        for node in par_nodes:
+            if node["tenor_years"] < 0.5:
+                simple_growth = 1 + node["rate"] * node["tenor_years"]
+                if simple_growth <= 0:
+                    raise ValueError(f"non-positive discount factor at {node['tenor_years']}Y")
+                zero_nodes.append({"tenor_years": node["tenor_years"],
+                                   "rate": math.log(simple_growth) / node["tenor_years"]})
+        coupon_dfs_sum = 0.0
+        for period_number in range(1, int(par_nodes[-1]["tenor_years"] * 2 + 1e-9) + 1):
+            tenor = period_number / 2
+            if tenor <= par_nodes[0]["tenor_years"]:
+                par_yield = par_nodes[0]["rate"]
+            else:
+                par_yield = cls.interpolate_rate(par_nodes, tenor)
+            if par_yield is None:
+                raise ValueError(f"no par yield for {tenor}Y")
+            df = (1 - par_yield / 2 * coupon_dfs_sum) / (1 + par_yield / 2)
+            if df <= 0:
+                raise ValueError(f"non-positive discount factor at {tenor}Y")
+            coupon_dfs_sum += df
+            zero_nodes.append({"tenor_years": tenor, "rate": -math.log(df) / tenor})
+        return zero_nodes
+
+    @classmethod
+    def discount_factor(cls, curve, t):
+        """exp(-z(t) * t), z linear between nodes and flat before the first one; D(0) = 1, no extrapolation"""
+        if t <= 0:
+            return 1.0
+        nodes = curve["zero_nodes"]
+        if t <= nodes[0]["tenor_years"]:
+            zero_rate = nodes[0]["rate"]
+        else:
+            zero_rate = cls.interpolate_rate(nodes, t)
+            if zero_rate is None:
+                raise ValueError(f"t={t} outside curve {curve['curve_name']} range [0, {nodes[-1]['tenor_years']}]")
+        return math.exp(-zero_rate * t)
+
+    @classmethod
+    def calculate_npv(cls, curve, notional, fixed_rate, maturity_years, payments_per_year, direction, elapsed_years=0.0):
+        schedule = cls.build_schedule(curve, maturity_years, payments_per_year, elapsed_years)
         fixed = cls.pv_fixed_leg(schedule, notional, fixed_rate)
         floating = cls.pv_floating_leg(schedule, notional)
         if direction == "PAY_FIXED":
@@ -415,22 +640,24 @@ class InterestRateSwapPnLService(PnLService):
         raise ValueError(f"Unsupported IRS direction: {direction}")
 
     @classmethod
-    def build_schedule(cls, curve, maturity_years, payments_per_year):
-        period_count = maturity_years * payments_per_year
-        accrual = 1.0
+    def build_schedule(cls, curve, maturity_years, payments_per_year, elapsed_years=0.0):
+        """Payments after elapsed_years; the period in progress projects its rate over the stub from now to its payment"""
+        accrual = 1.0 / payments_per_year
         schedule = []
-        previous_df = 1.0
-        for period_number in range(1, round(period_count) + 1):
-            payment_time = period_number / payments_per_year
+        for period_number in range(1, round(maturity_years * payments_per_year) + 1):
+            payment_time = period_number * accrual - elapsed_years
+            if payment_time <= 0:
+                continue
+            start_time = max(payment_time - accrual, 0.0)
+            start_df = cls.discount_factor(curve, start_time)
             discount_factor = cls.discount_factor(curve, payment_time)
-            forward_rate = (previous_df / discount_factor - 1) / accrual
+            forward_rate = (start_df / discount_factor - 1) / (payment_time - start_time)
             schedule.append({
                 "payment_time": payment_time,
                 "accrual": accrual,
                 "discount_factor": discount_factor,
                 "forward_rate": forward_rate,
             })
-            previous_df = discount_factor
         return schedule
 
     @staticmethod

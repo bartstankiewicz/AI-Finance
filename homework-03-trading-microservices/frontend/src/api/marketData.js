@@ -28,4 +28,10 @@ export const refreshWatchlist = (assetClass, count) =>
     timeoutMs: CHECK_TIMEOUT_MS * Math.max(count, 1),
   }).then((res) => res.results)
 
+// { curves: { 'CURVE_NAME:TENOR': CURVE_POINT }, sources: { ECB|FRED|NBP: { enabled, health, ... } } }
+export const getCurves = () => getJson(`${BASE}/curves`)
+
+// { refreshing: ['ECB', 'FRED', 'NBP'] } - triggers background curve poll; new points arrive over the stream
+export const refreshCurves = () => postJson(`${BASE}/curves/refresh`, null)
+
 export const openStream = () => new EventSource(`${BASE}/market-data/stream`)

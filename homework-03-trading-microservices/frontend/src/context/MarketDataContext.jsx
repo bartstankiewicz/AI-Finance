@@ -1,25 +1,51 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import useSseStream from '../hooks/useSseStream.js'
 import usePersistentState from '../hooks/usePersistentState.js'
-import { getHistory, getSnapshot, openStream, putWatchlist } from '../api/marketData.js'
+import { getCurves, getHistory, getSnapshot, openStream, putWatchlist } from '../api/marketData.js'
 
 const HISTORY_LENGTH = 500
 const STALE_AFTER_MS = 90_000 // ~3x HEARTBEAT_INTERVAL of market-data-service-v2; real ticks can be hours apart
-const NON_TICK_EVENTS = ['CURVE', 'HEARTBEAT']
+const NON_TICK_EVENTS = ['CURVE', 'CURVE_POINT', 'HEARTBEAT']
 const RECEIVED_STORAGE_KEY = 'marketData.received'
+// Watchlists saved in localStorage before the FOREX -> FX rename would fail backend validation and show a duplicate tab
+const LEGACY_ASSET_CLASSES = { FOREX: 'FX' }
 
 const loadCounted = () => JSON.parse(sessionStorage.getItem(RECEIVED_STORAGE_KEY) ?? '{}')
 
-// Separate contexts: data changes per tick batch, stream status and watchlist rarely - consumers re-render only for what they read
+// Separate contexts: data changes per tick batch, stream status, watchlist and curves rarely - consumers re-render only for what they read
 const MarketDataContext = createContext(null)
 const MarketStreamContext = createContext(null)
 const WatchlistContext = createContext(null)
+const CurvesContext = createContext(null)
 
 // What a chart plots: spot price, or yield for bonds (no spot); undefined = nothing to plot (options)
 export const plotValue = (tick) => tick?.spot ?? tick?.yield
 
 // Instrument id: the same symbol from two providers is two different quotes (same format as /market-data/history keys)
 export const tickKey = (item) => `${item.source}:${item.asset_class}:${item.symbol}`
+
+// Bond curve id: one yield curve per (source, currency), e.g. 'ECB:EUR', 'FRED:USD'
+export const curveKey = (item) => `${item.source}:${item.currency}`
+export const curveChartId = (item) => `CURVE:${item.source}:${item.currency}`
+export const isCurveChartId = (id) => typeof id === 'string' && id.startsWith('CURVE:')
+export const parseCurveChartId = (id) => {
+  const [, source, currency] = id.split(':')
+  return { source, currency }
+}
+
+const normalizeWatchlist = (items) => {
+  const seen = new Set()
+  const result = []
+  for (const item of items) {
+    const assetClass = LEGACY_ASSET_CLASSES[item.asset_class] ?? item.asset_class
+    const normalized = assetClass === item.asset_class ? item : { ...item, asset_class: assetClass }
+    const key = tickKey(normalized)
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(normalized)
+  }
+  return result
+}
 
 // seq = backend event_id: unique and increasing, also across service restarts
 // time = when the quote was polled: provider timestamps stay at the last trade (e.g. 21:00 UTC close) while the market is shut
@@ -51,16 +77,39 @@ export function MarketDataProvider({ children }) {
   // tickKey -> { count, seq }: ticks received over the stream in this tab (survives refresh); seq skips ticks the stream replays
   const [counted, setCounted] = useState(loadCounted)
   // Like the blotter watchlist the browser owns it (no users); localStorage so it is shared by tabs and survives restarts
-  const [watchlist, setStoredWatchlist] = usePersistentState('marketData.watchlist', [], localStorage)
+  const [rawWatchlist, setStoredWatchlist] = usePersistentState('marketData.watchlist', [], localStorage)
+  const watchlist = useMemo(() => normalizeWatchlist(rawWatchlist), [rawWatchlist])
   const [watchlistError, setWatchlistError] = useState(null)
   const watchlistRef = useRef(watchlist)
   watchlistRef.current = watchlist
+
+  // Bond yield curves: { 'CURVE_NAME:TENOR': CURVE_POINT }, updated from GET /curves and live CURVE_POINT SSE events
+  const [curves, setCurves] = useState({})
+  const [curveSources, setCurveSources] = useState(null)
+  const [curvesError, setCurvesError] = useState(null)
+  const [bondWatchlist, setBondWatchlist] = usePersistentState('marketData.bondWatchlist', [], localStorage)
+
+  const loadCurves = useCallback(
+    () =>
+      getCurves()
+        .then(({ curves: nextCurves, sources }) => {
+          setCurves((prev) => ({ ...prev, ...nextCurves }))
+          setCurveSources(sources)
+          setCurvesError(null)
+        })
+        .catch((err) => {
+          setCurvesError(err)
+          console.error('curves failed', err)
+        }),
+    [],
+  )
 
   useEffect(() => {
     getSnapshot()
       .then((quotes) => setLatest((prev) => ({ ...Object.fromEntries(quotes.map((tick) => [tickKey(tick), tick])), ...prev })))
       .catch((err) => console.error('snapshot failed', err))
-  }, [])
+    loadCurves()
+  }, [loadCurves])
 
   const loadHistory = () =>
     getHistory(HISTORY_LENGTH)
@@ -91,9 +140,18 @@ export function MarketDataProvider({ children }) {
     // Also fires after an automatic reconnect (e.g. service restart) - refill what we missed and resend the watchlist
     onOpen: () => {
       loadHistory()
+      loadCurves()
       saveWatchlist(watchlistRef.current)
     },
     onEvents: (events) => {
+      const curvePoints = events.filter((e) => e.event_type === 'CURVE_POINT')
+      if (curvePoints.length > 0) {
+        setCurves((prev) => ({
+          ...prev,
+          ...Object.fromEntries(curvePoints.map((p) => [`${p.curve_name}:${p.tenor}`, p])),
+        }))
+      }
+
       const ticks = events.filter((e) => !NON_TICK_EVENTS.includes(e.event_type))
       if (ticks.length === 0) return
 
@@ -137,11 +195,26 @@ export function MarketDataProvider({ children }) {
     }),
     [watchlist, watchlistError],
   )
+  const curveData = useMemo(
+    () => ({
+      curves,
+      sources: curveSources,
+      error: curvesError,
+      bondWatchlist,
+      reloadCurves: loadCurves,
+      addBond: (item) =>
+        setBondWatchlist((prev) => (prev.some((w) => curveKey(w) === curveKey(item)) ? prev : [...prev, item])),
+      removeBond: (item) => setBondWatchlist((prev) => prev.filter((w) => curveKey(w) !== curveKey(item))),
+    }),
+    [curves, curveSources, curvesError, bondWatchlist, loadCurves, setBondWatchlist],
+  )
 
   return (
     <MarketStreamContext.Provider value={stream}>
       <WatchlistContext.Provider value={watched}>
-        <MarketDataContext.Provider value={data}>{children}</MarketDataContext.Provider>
+        <CurvesContext.Provider value={curveData}>
+          <MarketDataContext.Provider value={data}>{children}</MarketDataContext.Provider>
+        </CurvesContext.Provider>
       </WatchlistContext.Provider>
     </MarketStreamContext.Provider>
   )
@@ -155,3 +228,6 @@ export const useMarketStream = () => useContext(MarketStreamContext)
 
 // { watchlist: [{ asset_class, symbol, source }], error, add(item), remove(item) }
 export const useWatchlist = () => useContext(WatchlistContext)
+
+// { curves, sources, error, bondWatchlist, reloadCurves, addBond, removeBond }
+export const useCurves = () => useContext(CurvesContext)

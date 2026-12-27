@@ -54,7 +54,7 @@ class AlphaVantageEquityProvider(AlphaVantageProvider):
 
 class AlphaVantageForexProvider(AlphaVantageProvider):
     """FX pairs, symbol e.g. 'EUR/USD'"""
-    ASSET_CLASS = "FOREX"
+    ASSET_CLASS = "FX"
     FUNCTION = "CURRENCY_EXCHANGE_RATE"
 
     def _params(self, symbol):
@@ -81,8 +81,8 @@ class AlphaVantageCommodityProvider(AlphaVantageProvider):
         return "", {"function": function, "interval": self.INTERVAL}
 
 
-class AlphaVantageFuturesProvider(AlphaVantageCommodityProvider):
-    """Daily spot of the futures underlying commodity, symbol = underlying_symbol (e.g. 'WTI')"""
+class AlphaVantageFuturesProvider(AlphaVantageEquityProvider):
+    """Spot of the equity futures underlying stock/ETF, symbol = underlying_symbol (e.g. 'SPY')"""
     ASSET_CLASS = "FUTURES"
 
 

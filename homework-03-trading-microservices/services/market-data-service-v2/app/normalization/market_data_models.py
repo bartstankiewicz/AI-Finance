@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 @dataclass(frozen=True)
 class MarketDataTick:
     symbol: str                 # canonical symbol, e.g. 'AAPL', 'EUR/USD', 'XAU/USD'
-    asset_class: str            # v1 names: 'EQUITY' | 'FOREX' | 'COMMODITY' | 'FIXED_INCOME' | ...
+    asset_class: str            # 'EQUITY' | 'FX' | 'COMMODITY' | 'BOND' | ...
     source: str                 # provider SOURCE, e.g. 'FINNHUB', 'ALPHA_VANTAGE', 'TWELVE_DATA'
     timestamp: datetime         # provider quote time (UTC, tz-aware) -> event_time
     currency: Optional[str] = None

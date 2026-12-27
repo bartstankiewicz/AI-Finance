@@ -7,6 +7,7 @@ import { ChartSessionsProvider } from './features/market-data/ChartSessions.jsx'
 import PricingPage from './features/pricing/PricingPage.jsx'
 import BooksPage from './features/books/BooksPage.jsx'
 import TradeGenerationPage from './features/trade-generation/TradeGenerationPage.jsx'
+import TradingTicketPage from './features/trading-ticket/TradingTicketPage.jsx'
 import TradeActionPage from './features/trade-action/TradeActionPage.jsx'
 import BlotterPage from './features/blotter/BlotterPage.jsx'
 import { BlotterSessionsProvider } from './features/blotter/BlotterSessions.jsx'
@@ -18,11 +19,16 @@ const PAGES = {
   'Market Data': MarketDataPage,
   'Pricing Data': PricingPage,
   'Books': BooksPage,
+  'Trading Ticket': TradingTicketPage,
   'Trade Generation': TradeGenerationPage,
   'Trade Action': TradeActionPage,
   'Blotter': BlotterPage,
   'Monitoring': MonitoringPage,
 }
+
+// Backup pages: reachable only by URL (#/trade-generation), not listed in the Sidebar
+const HIDDEN_PAGES = new Set(['Trade Generation'])
+const SIDEBAR_PAGES = Object.keys(PAGES).filter((page) => !HIDDEN_PAGES.has(page))
 
 const DEFAULT_PAGE = 'Overview'
 
@@ -50,7 +56,7 @@ export default function App() {
       <ChartSessionsProvider>
         <BlotterSessionsProvider>
           <div className="app">
-            <Sidebar pages={Object.keys(PAGES)} active={activePage} onSelect={navigate} />
+            <Sidebar pages={SIDEBAR_PAGES} active={activePage} onSelect={navigate} />
 
             <main className="app__content">
               {Page ? <Page /> : <p className="placeholder">{activePage} – coming soon</p>}

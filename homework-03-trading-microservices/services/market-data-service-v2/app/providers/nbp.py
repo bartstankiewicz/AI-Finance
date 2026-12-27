@@ -30,7 +30,7 @@ class NBPProvider(BaseProvider):
 
 class NBPForexProvider(NBPProvider):
     """Official fixing of one PLN pair, symbol e.g. 'USD/PLN', 'EUR/PLN'; table A = mid, table C = bid/ask"""
-    ASSET_CLASS = "FOREX"
+    ASSET_CLASS = "FX"
     TABLE = "A"
 
     @classmethod

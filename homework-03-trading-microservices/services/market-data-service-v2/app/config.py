@@ -24,6 +24,12 @@ PORT = int(os.getenv("MARKET_DATA_PORT", "8001"))
 ACTIVE_TRADES_URL = os.getenv("ACTIVE_TRADES_URL", "http://localhost:8006/trades?status=ACTIVE&limit=1000")
 ACTIVE_TRADES_INTERVAL = float(os.getenv("ACTIVE_TRADES_INTERVAL", "30"))
 
+# Benchmark for book alpha/beta, always polled. Free plans have no S&P 500 index (premium everywhere), so SPY
+# (ETF tracking it) is the proxy; Finnhub = largest free budget (60 req/min, no daily cap)
+BENCHMARK_SOURCE = os.getenv("BENCHMARK_SOURCE", "FINNHUB")
+BENCHMARK_ASSET_CLASS = os.getenv("BENCHMARK_ASSET_CLASS", "EQUITY")
+BENCHMARK_SYMBOL = os.getenv("BENCHMARK_SYMBOL", "SPY")
+
 MAX_WATCHLIST_SIZE = int(os.getenv("MAX_WATCHLIST_SIZE", "50"))
 HISTORY_SIZE = int(os.getenv("HISTORY_SIZE", "500"))  # in-memory ticks per symbol for /history
 

@@ -12,6 +12,25 @@
   &__scroll {
     max-height: 70vh;
     overflow: auto;
+
+    // Styled scrollbar is classic (takes space) instead of an overlay that covers the last row on hover
+    &::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+
+    &::-webkit-scrollbar-track {
+      background: $color-surface-2;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      border-radius: 5px;
+      background: $color-border;
+
+      &:hover {
+        background: $color-muted;
+      }
+    }
   }
 
   &__footer {
@@ -27,7 +46,7 @@
 
   th,
   td {
-    padding: 10px 14px;
+    padding: 5px 14px;
     text-align: left;
     white-space: nowrap;
   }
@@ -40,7 +59,7 @@
   &--compact {
     th,
     td {
-      padding: 4px 8px;
+      padding: 2px 8px;
     }
 
     table {
@@ -73,9 +92,15 @@
     text-transform: inherit;
     cursor: pointer;
 
-    &:hover {
+    &:hover,
+    &.is-open {
       color: $color-text;
     }
+  }
+
+  &__filter-icon {
+    display: inline-flex;
+    color: $color-accent;
   }
 
   th[draggable='true'] {
@@ -129,5 +154,55 @@
 
   tbody tr:hover td {
     background: $color-surface-2;
+  }
+}
+
+// Per-column sort/filter popover (ColumnMenu), fixed so the scroll container does not clip it
+.column-menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid $color-border;
+  border-radius: $radius;
+  background: $color-surface;
+  box-shadow: 0 8px 24px color-mix(in srgb, #{$color-bg} 60%, transparent);
+  font-size: 0.875rem;
+
+  &__group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+
+    & + & {
+      padding-top: 8px;
+      border-top: 1px solid $color-border;
+    }
+
+    .btn--link {
+      align-self: flex-start;
+    }
+  }
+
+  &__item {
+    padding: 6px 8px;
+    border: none;
+    border-radius: calc(#{$radius} / 2);
+    background: none;
+    color: $color-text;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+
+    &:hover {
+      background: $color-surface-2;
+    }
+
+    &.is-active {
+      color: $color-accent;
+      font-weight: 500;
+    }
   }
 }

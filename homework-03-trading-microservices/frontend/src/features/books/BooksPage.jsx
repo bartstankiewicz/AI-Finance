@@ -3,7 +3,7 @@ import DataTable from '../../components/DataTable.jsx'
 import Panel from '../../components/Panel.jsx'
 import StatusBadge from '../../components/StatusBadge.jsx'
 import QueryNotice from '../../components/QueryNotice.jsx'
-import TableFilters, { NoMatches } from '../../components/TableFilters.jsx'
+import { NoMatches } from '../../components/TableFilters.jsx'
 import usePolling from '../../hooks/usePolling.js'
 import usePersistentState from '../../hooks/usePersistentState.js'
 import useTableView from '../../hooks/useTableView.js'
@@ -33,7 +33,7 @@ export default function BooksPage() {
   }
 
   const columns = [
-    { key: 'name', label: 'Book Name', sortable: true },
+    { key: 'name', label: 'Book Name', sortable: true, filter: 'text' },
     { key: 'book_id', label: 'Book ID', sortable: true, format: shortId },
     { key: 'expected_asset_class', label: 'Asset Class', sortable: true, filter: 'text' },
     {
@@ -70,13 +70,14 @@ export default function BooksPage() {
       <section className="section">
         <QueryNotice what="books" service="Books Service" error={error} updatedAt={updatedAt} onRetry={reload} />
         {actionError && <p className="error">{actionError}</p>}
-        <TableFilters columns={columns} filters={table.filters} onChange={table.setFilters} />
         <DataTable
           columns={columns}
           rows={table.rows}
           rowKey="book_id"
           sort={table.sort}
-          onSort={table.toggleSort}
+          onSortChange={table.setSort}
+          filters={table.filters}
+          onFilterChange={table.setFilter}
           loading={loading}
           emptyMessage={
             error && !books ? 'Books unavailable'

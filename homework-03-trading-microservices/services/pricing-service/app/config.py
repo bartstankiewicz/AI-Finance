@@ -22,7 +22,14 @@ RECENT_CACHE_SIZE = int(os.environ.get('RECENT_CACHE_SIZE', 1000))
 PER_TRADE_CACHE_SIZE = int(os.environ.get('PER_TRADE_CACHE_SIZE', 50))
 MAX_CACHED_TRADES = int(os.environ.get('MAX_CACHED_TRADES', 10000))
 
-# Benchmark tick symbol from market-data-service (MARKET_DATA_INDEX asset class)
-BENCHMARK_SYMBOL = os.environ.get('BENCHMARK_SYMBOL', 'S&P500')
-BENCHMARK_SOURCE = os.environ.get('BENCHMARK_SOURCE', DEFAULT_MARKET_DATA_SOURCE)
+# Real S&P 500 proxy (SPY ETF) permanently polled by market-data-service; v1 synthetic: S&P500 / GENERATED
+BENCHMARK_SYMBOL = os.environ.get('BENCHMARK_SYMBOL', 'SPY')
+BENCHMARK_SOURCE = os.environ.get('BENCHMARK_SOURCE', 'FINNHUB')
 ALPHA_BETA_WINDOW = int(os.environ.get('ALPHA_BETA_WINDOW', 100))
+
+# Equity futures cost of carry; same constant as trade-generation-service (ticket trade_price)
+FUTURES_RISK_FREE_RATE = 0.05
+
+# European equity option defaults (same constants as trade-generation-service)
+OPTION_VOLATILITY = 0.25
+OPTION_DIVIDEND_YIELD = 0.02

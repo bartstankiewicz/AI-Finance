@@ -4,7 +4,7 @@ import DataTable from '../../components/DataTable.jsx'
 import StatusBadge from '../../components/StatusBadge.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
-import TableFilters, { NoMatches } from '../../components/TableFilters.jsx'
+import { NoMatches } from '../../components/TableFilters.jsx'
 import { plotValue, tickKey, useMarketData, useMarketStream, useWatchlist } from '../../context/MarketDataContext.jsx'
 import { getProviders, refreshWatchlist } from '../../api/marketData.js'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
@@ -12,15 +12,17 @@ import usePersistentState from '../../hooks/usePersistentState.js'
 import usePolling from '../../hooks/usePolling.js'
 import useTableView from '../../hooks/useTableView.js'
 import { parseTimestamp } from '../../utils/format.js'
+import BondCurvesPanel from './BondCurvesPanel.jsx'
 import { useChartSessions } from './ChartSessions.jsx'
 import WatchlistPanel from './WatchlistPanel.jsx'
 import './MarketDataPage.scss'
 
 const ALL = 'ALL'
+const BOND = 'BOND'
 const PROVIDERS_POLL_MS = 30_000 // enabled sources change only with API keys / service restart
 
-// Tab order; asset classes not listed here (new generators) follow alphabetically
-const CLASS_ORDER = ['MARKET_DATA_INDEX', 'EQUITY', 'FOREX', 'COMMODITY', 'FUTURES', 'FIXED_INCOME', 'EUROPEAN_OPTION']
+// Market Data tabs: derivatives (Futures, European Option) are excluded; Bond shows yield curves
+const VISIBLE_CLASSES = ['EQUITY', 'FX', 'COMMODITY', BOND]
 
 // Local time; date only when not today (EOD quotes of real feeds can be a day old).
 // Midnight UTC = date-only quote (Alpha Vantage 'latest trading day', daily commodities) - no time to show
@@ -57,7 +59,7 @@ const FIELDS = {
   underlying_symbol: { label: 'Underlying' },
   volatility: { label: 'Volatility', format: percent(2), numeric: true },
   dividend_yield: { label: 'Dividend Yield', format: percent(2), numeric: true },
-  currency: { label: 'Currency' },
+  currency: { label: 'Currency', filter: 'text' },
   event_id: { label: 'Event ID' },
   snapshot_type: { label: 'Snapshot Type' },
   snapshot_time: { label: 'Snapshot Time', format: timeOfDay },
@@ -71,20 +73,18 @@ const DEFAULT_COLUMNS = {
   EQUITY: PRICE_COLUMNS,
   COMMODITY: PRICE_COLUMNS,
   FUTURES: PRICE_COLUMNS,
-  FOREX: ['symbol', 'source', 'market', 'timestamp', 'bid', 'ask', 'spot', 'currency', 'domestic_rate', 'foreign_rate', 'received', 'plot', 'remove'],
-  FIXED_INCOME: ['symbol', 'source', 'market', 'timestamp', 'yield', 'last_yield', 'face_value', 'currency', 'received', 'plot', 'remove'],
+  FX: ['symbol', 'source', 'market', 'timestamp', 'bid', 'ask', 'spot', 'currency', 'domestic_rate', 'foreign_rate', 'received', 'plot', 'remove'],
+  BOND: ['symbol', 'source', 'market', 'timestamp', 'yield', 'last_yield', 'face_value', 'currency', 'received', 'plot', 'remove'],
   EUROPEAN_OPTION: ['symbol', 'source', 'market', 'timestamp', 'underlying_symbol', 'volatility', 'dividend_yield', 'received', 'remove'],
   [ALL]: ['symbol', 'source', 'market', 'asset_class', 'timestamp', 'spot', 'yield', 'volatility', 'received', 'plot', 'remove'],
 }
 const DEFAULT_PINNED = ['symbol']
 const FALLBACK_COLUMNS = Object.keys(FIELDS).concat('market', 'received', 'remove')
 
-const classLabel = (assetClass) =>
-  assetClass === ALL ? 'All' : assetClass.toLowerCase().split('_').map((w) => w[0].toUpperCase() + w.slice(1)).join(' ')
-
-const byClassOrder = (a, b) => {
-  const rank = (c) => (CLASS_ORDER.includes(c) ? CLASS_ORDER.indexOf(c) : CLASS_ORDER.length)
-  return rank(a) - rank(b) || a.localeCompare(b)
+const classLabel = (assetClass) => {
+  if (assetClass === ALL) return 'All'
+  if (assetClass === 'FX') return 'FX'
+  return assetClass.toLowerCase().split('_').map((w) => w[0].toUpperCase() + w.slice(1)).join(' ')
 }
 
 // Asks the providers now for every watched instrument of the tab; prices/timestamps arrive over the stream
@@ -194,7 +194,6 @@ function TicksTable({ assetClass, items, latest, received, closed, loading, onRe
             key,
             label: 'Feed',
             sortable: true,
-            filter: 'prefix',
             // Scheduler: provider quote time unchanged for MARKET_CLOSED_AFTER (closed market or end-of-day feed)
             render: (row) =>
               !row.market ? '—'
@@ -215,7 +214,6 @@ function TicksTable({ assetClass, items, latest, received, closed, loading, onRe
   return (
     <>
       <div className="ticks-toolbar">
-        <TableFilters columns={layout.columns} filters={table.filters} onChange={table.setFilters} />
         <div className="ticks-toolbar__actions">
           <button
             className="btn"
@@ -236,7 +234,9 @@ function TicksTable({ assetClass, items, latest, received, closed, loading, onRe
           rows={table.rows}
           rowKey="id"
           sort={table.sort}
-          onSort={table.toggleSort}
+          onSortChange={table.setSort}
+          filters={table.filters}
+          onFilterChange={table.setFilter}
           onMoveColumn={layout.move}
           loading={loading}
           emptyMessage={
@@ -258,12 +258,9 @@ export default function MarketDataPage() {
   const [savedClass, setSavedClass] = usePersistentState('marketData.assetClass', null)
   const totalReceived = Object.values(received).reduce((sum, n) => sum + n, 0)
 
-  // Tabs: every class an enabled source can quote, plus classes already watched (e.g. source disabled later)
   const enabled = (providers.data ?? []).filter((provider) => provider.enabled)
-  const classes = [...new Set([...enabled.flatMap((p) => p.asset_classes), ...watchlist.map((w) => w.asset_class)])]
-    .sort(byClassOrder)
-  const tabs = [...classes, ALL]
-  const assetClass = tabs.includes(savedClass) ? savedClass : (classes[0] ?? ALL)
+  const tabs = [...VISIBLE_CLASSES, ALL]
+  const assetClass = tabs.includes(savedClass) ? savedClass : VISIBLE_CLASSES[0]
   // Only what the user watches; the stream also carries symbols polled for active trades
   const items = assetClass === ALL ? watchlist : watchlist.filter((item) => item.asset_class === assetClass)
   const sources = providers.data
@@ -301,19 +298,25 @@ export default function MarketDataPage() {
             </button>
           ))}
         </div>
-        {assetClass !== ALL && (
-          <WatchlistPanel key={`form.${assetClass}`} assetClass={assetClass} sources={sources} providersError={providers.error} />
+        {assetClass === BOND ? (
+          <BondCurvesPanel loading={status === 'CONNECTING'} />
+        ) : (
+          <>
+            {assetClass !== ALL && (
+              <WatchlistPanel key={`form.${assetClass}`} assetClass={assetClass} sources={sources} providersError={providers.error} />
+            )}
+            <TicksTable
+              key={`table.${assetClass}`}
+              assetClass={assetClass}
+              items={items}
+              latest={latest}
+              received={received}
+              closed={closed}
+              loading={status === 'CONNECTING'}
+              onRemove={remove}
+            />
+          </>
         )}
-        <TicksTable
-          key={`table.${assetClass}`}
-          assetClass={assetClass}
-          items={items}
-          latest={latest}
-          received={received}
-          closed={closed}
-          loading={status === 'CONNECTING'}
-          onRemove={remove}
-        />
       </section>
     </>
   )

@@ -7,15 +7,26 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import structlog
 
-from config import ACTIVE_TRADES_INTERVAL, ACTIVE_TRADES_URL, MAX_WATCHLIST_SIZE
+from config import (ACTIVE_TRADES_INTERVAL, ACTIVE_TRADES_URL, BENCHMARK_ASSET_CLASS, BENCHMARK_SOURCE,
+                    BENCHMARK_SYMBOL, MAX_WATCHLIST_SIZE)
 
 MAX_SYMBOL_LENGTH = 32
-
-# Trade/book asset class names differ from tick names (see market-data-service Input_AI.md §8)
-TRADE_ASSET_CLASSES = {"FX": "FOREX", "BOND": "FIXED_INCOME"}
+BENCHMARK_KIND = "BENCHMARK"
 
 # Internal compose traffic must not go through the system proxy
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def subscribe_benchmark(scheduler, source=BENCHMARK_SOURCE, asset_class=BENCHMARK_ASSET_CLASS,
+                        symbol=BENCHMARK_SYMBOL):
+    """Permanent subscription of the market benchmark (pricing alpha/beta), independent of the UI and trades"""
+    try:
+        scheduler.validate(source, asset_class, symbol)
+    except ValueError as exc:
+        structlog.get_logger().warning("benchmark_disabled", source=source, symbol=symbol, error=str(exc))
+        return
+    scheduler.replace_subscribers(BENCHMARK_KIND, [(source, asset_class, symbol, 1)])
+    structlog.get_logger().info("benchmark_subscribed", source=source, asset_class=asset_class, symbol=symbol)
 
 
 class Watchlist:
@@ -107,7 +118,7 @@ class ActiveTradesFeed:
                 errors[source] = f"{type(exc).__name__}: {exc}"
                 self.log.warning("active_trades_fetch_failed", source=source, error=str(exc))
                 continue
-            counts = Counter((TRADE_ASSET_CLASSES.get(trade["asset_class"], trade["asset_class"]), trade["symbol"])
+            counts = Counter((trade["asset_class"], trade["symbol"])
                              for trade in trades if trade.get("asset_class") and trade.get("symbol"))
             entries = []
             for (asset_class, symbol), count in sorted(counts.items()):

@@ -2,13 +2,11 @@ import { useState } from 'react'
 import { checkWatchlistItem } from '../../api/marketData.js'
 import { tickKey, useWatchlist } from '../../context/MarketDataContext.jsx'
 
-// Symbols accepted by the free providers (see market-data-service-v2 providers/); futures/options = underlying
+// Symbols accepted by the free providers (see market-data-service-v2 providers/)
 const SYMBOL_EXAMPLES = {
   EQUITY: 'AAPL',
-  FOREX: 'EUR/USD (ECB), USD/PLN (NBP)',
+  FX: 'EUR/USD (ECB), USD/PLN (NBP)',
   COMMODITY: 'XAU/USD, WTI',
-  FUTURES: 'WTI (underlying)',
-  EUROPEAN_OPTION: 'AAPL (underlying)',
 }
 
 // Adds an instrument of the selected asset class tab; the source is required (no default provider).

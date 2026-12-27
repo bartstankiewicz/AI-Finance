@@ -36,7 +36,7 @@ class TwelveDataEquityProvider(TwelveDataProvider):
 
 class TwelveDataForexProvider(TwelveDataProvider):
     """FX pairs, symbol e.g. 'EUR/USD', 'EUR/PLN'"""
-    ASSET_CLASS = "FOREX"
+    ASSET_CLASS = "FX"
 
 
 class TwelveDataCommodityProvider(TwelveDataProvider):

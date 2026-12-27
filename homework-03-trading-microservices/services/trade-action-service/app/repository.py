@@ -3,13 +3,31 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
 from sqlalchemy import update
+from shared.trading_shared.audit import AuditEventType, log_audit_info
 from shared.trading_shared.db import SessionFactory
-from shared.trading_shared.models import Trades
+from shared.trading_shared.models import Books, Trades
+from shared.trading_shared.serialization import to_jsonable
 import structlog
+
+# Trade fields copied to the TRADE_CREATED audit payload
+AUDITED_TRADE_FIELDS = (
+    "client_request_id", "source", "book_id", "asset_class", "symbol", "side", "quantity", "trade_price",
+    "trade_currency", "market_data_source", "price_timestamp",
+)
+
 
 class TradeActionRepository:
     def __init__(self):
         self.log = structlog.get_logger()
+
+    def get_book(self, book_id):
+        """Book fields needed by trade validation, or None if it does not exist"""
+        with SessionFactory() as session:
+            book = session.get(Books, book_id)
+            if book is None:
+                return None
+            return {"book_id": str(book.book_id), "name": book.name,
+                    "expected_asset_class": book.expected_asset_class, "is_active": book.is_active}
 
     def add_trade(self, trade_data):
         """Add a new trade to the database; returns trade_id, or None for a duplicate request"""
@@ -39,24 +57,33 @@ class TradeActionRepository:
                  close_reason=trade_data.get("close_reason"),
                  source=trade_data.get("source", "GENERATED"),
                  market_data_source=trade_data.get("market_data_source"),
+                 price_timestamp=trade_data.get("price_timestamp"),
                  client_request_id=trade_data.get("client_request_id"),
                  underlying_symbol=trade_data.get("underlying_symbol"),
                  option_type=trade_data.get("option_type"),
                  strike=trade_data.get("strike"),
                  volatility=trade_data.get("volatility"),
                  maturity_years=trade_data.get("maturity_years"),
+                 coupon_rate=trade_data.get("coupon_rate"),
+                 face_value=trade_data.get("face_value"),
                  notional=trade_data.get("notional"),
                  fixed_rate=trade_data.get("fixed_rate"),
                  payments_per_year=trade_data.get("payments_per_year"),
                  direction=trade_data.get("direction"),
+                 expiry_date=trade_data.get("expiry_date"),
+                 dividend_yield=trade_data.get("dividend_yield"),
+                 contract_size=trade_data.get("contract_size"),
                  trade_metadata=trade_data.get("trade_metadata")
             )
             session.add(record)
             session.flush()  # populate record.trade_id (Python-side default) before it's used below
             trade_id = record.trade_id
             session.commit()
-            self.log.info("trade_opened", entity_type="Trade", entity_id=str(trade_id),
-                          client_request_id=trade_data.get("client_request_id"))
+            log_audit_info(
+                self.log, AuditEventType.TRADE_CREATED, "trade_opened",
+                entity_type="Trade", entity_id=trade_id,
+                **to_jsonable({field: trade_data.get(field) for field in AUDITED_TRADE_FIELDS}),
+            )
             return trade_id
 
     def update_trade(self, trade_id, trade_data):

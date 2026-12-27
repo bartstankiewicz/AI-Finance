@@ -6,7 +6,7 @@ import Pagination, { pageCountOf } from '../../components/Pagination.jsx'
 import QueryNotice from '../../components/QueryNotice.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
-import TableFilters, { NoMatches } from '../../components/TableFilters.jsx'
+import { NoMatches } from '../../components/TableFilters.jsx'
 import { getBooks } from '../../api/books.js'
 import { getBookMetrics, getTradeValuations } from '../../api/pricing.js'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
@@ -161,6 +161,7 @@ export default function PricingPage() {
     view.setFilters(next)
     setPage(1)
   }
+  const setFilter = (key, value) => setFilters({ ...view.filters, [key]: value })
 
   const liveCount = streamRows.filter((row) => row.status !== 'SETTLED').length
   const staleCount = streamRows.filter((row) => row.status === 'STALE').length
@@ -200,7 +201,6 @@ export default function PricingPage() {
           />
         </div>
         <div className="pricing-toolbar">
-          <TableFilters columns={layout.columns} filters={view.filters} onChange={setFilters} />
           <ColumnSettings layout={layout} />
         </div>
         <DataTable
@@ -208,7 +208,9 @@ export default function PricingPage() {
           rows={pageRows}
           rowKey="trade_id"
           sort={view.sort}
-          onSort={view.toggleSort}
+          onSortChange={view.setSort}
+          filters={view.filters}
+          onFilterChange={setFilter}
           onMoveColumn={layout.move}
           loading={status === 'CONNECTING'}
           footer={

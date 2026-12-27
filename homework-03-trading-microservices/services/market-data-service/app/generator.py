@@ -205,7 +205,7 @@ class EquityMarketDataGenerator(MarketDataGenerator):
 
 class FixedIncomeMarketDataGenerator(MarketDataGenerator):
     """Bond market inputs: face value + yield; PV (fair value) is computed in pricing-service"""
-    asset_class = "FIXED_INCOME"
+    asset_class = "BOND"
     symbol = "GOVT"
     currency = "PERCENT_OF_PAR"
     initial_price = 100.0
@@ -226,7 +226,7 @@ class FixedIncomeMarketDataGenerator(MarketDataGenerator):
 
 class ForexMarketDataGenerator(MarketDataGenerator):
     """Spot random walk; domestic/foreign rates are the current InterestRates of the pair currencies"""
-    asset_class = "FOREX"
+    asset_class = "FX"
     symbol = "EUR/USD"
     initial_price = 1.2
     decimal_places = 4

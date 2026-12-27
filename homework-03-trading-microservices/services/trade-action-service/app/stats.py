@@ -1,9 +1,10 @@
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 
 RECENT_LIMIT = 20
+OUTCOME_LOOKUP_LIMIT = 1000  # results kept for GET /trade-actions/<client_request_id>, oldest evicted first
 THROUGHPUT_WINDOW_S = 60
 DB_WRITE_OUTCOMES = ("OPENED", "CLOSED")
 
@@ -26,8 +27,9 @@ class ProcessingStats:
         self._finished_at = deque()
         self._recent_actions = deque(maxlen=RECENT_LIMIT)
         self._recent_rejections = deque(maxlen=RECENT_LIMIT)
+        self._by_request = OrderedDict()
 
-    def record(self, action, outcome, wait_ms, processing_ms, message=None, symbol=None):
+    def record(self, action, outcome, wait_ms, processing_ms, message=None, symbol=None, trade_id=None):
         now = time.perf_counter()
         payload = action if isinstance(action, dict) else {}
         entry = {
@@ -35,6 +37,7 @@ class ProcessingStats:
             "finished_at": _utcnow(),
             "action_type": payload.get("action_type"),
             "entity_id": payload.get("trade_id") or payload.get("client_request_id"),
+            "trade_id": trade_id or payload.get("trade_id"),
             "symbol": symbol or payload.get("symbol") or payload.get("underlying_symbol"),
             "outcome": outcome,
             "wait_ms": round(wait_ms, 2),
@@ -54,6 +57,17 @@ class ProcessingStats:
             self._recent_actions.appendleft(entry)
             if outcome in ("REJECTED", "ERROR"):
                 self._recent_rejections.appendleft(entry)
+            request_id = payload.get("client_request_id")
+            if request_id:
+                self._by_request[request_id] = entry
+                self._by_request.move_to_end(request_id)
+                if len(self._by_request) > OUTCOME_LOOKUP_LIMIT:
+                    self._by_request.popitem(last=False)
+
+    def outcome(self, client_request_id):
+        """Processed entry of an action by its client_request_id, or None (still queued, unknown or evicted)"""
+        with self._lock:
+            return self._by_request.get(client_request_id)
 
     def _trim_window(self, now):
         while self._finished_at and now - self._finished_at[0] > THROUGHPUT_WINDOW_S:

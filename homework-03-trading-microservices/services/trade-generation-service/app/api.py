@@ -1,10 +1,17 @@
 from bottle import Bottle, request, response
+import structlog
+
+from ticket import TradeTicketUnavailable
+
 
 class TradeGeneratorApi(Bottle):
-    def __init__(self, action_client, publisher):
+    def __init__(self, action_client, publisher, ticket_service, market_data_requester):
         super().__init__()
         self.generation_status = action_client
         self.publisher = publisher
+        self.ticket_service = ticket_service
+        self.market_data_requester = market_data_requester
+        self.log = structlog.get_logger()
         self.route('/health', method='GET', callback=self.health)
         self.route('/generate-once', method='POST', callback=self.generate_once)
         self.route('/start', method='POST', callback=self.start)
@@ -13,6 +20,9 @@ class TradeGeneratorApi(Bottle):
         self.route('/configs', method='GET', callback=self.get_configs)
         self.route('/configs', method='POST', callback=self.configs)
         self.route('/actions/stream', method='GET', callback=self.actions_stream)
+        self.route('/trade-tickets', method='POST', callback=self.trade_ticket)
+        self.route('/trade-tickets/options', method='GET', callback=self.trade_ticket_options)
+        self.route('/market-data/quotes', method='POST', callback=self.request_market_data_quotes)
 
     def health(self):
         """Health check requested"""
@@ -67,3 +77,37 @@ class TradeGeneratorApi(Bottle):
         response.content_type = "text/event-stream"
         response.set_header("Cache-Control", "no-cache")
         return self.publisher.stream_events()
+
+    def trade_ticket(self):
+        """Manual trade ticket: validated synchronously, priced from live SSE quote, pushed to trade-action-service"""
+        ticket = request.json
+        if not isinstance(ticket, dict):
+            self.log.warning("trade_ticket_invalid_body")
+            response.status = 400
+            return {"error": "Request body must be a JSON object"}
+        try:
+            result = self.ticket_service.submit(ticket)
+        except TradeTicketUnavailable as e:
+            response.status = 503
+            return {"error": str(e)}
+        except ValueError as e:
+            response.status = 400
+            return {"error": str(e)}
+        response.status = 202
+        return {"message": "Trade ticket accepted", **result}
+
+    def trade_ticket_options(self):
+        """Choices accepted by POST /trade-tickets"""
+        return self.ticket_service.options()
+
+    def request_market_data_quotes(self):
+        """Request one-shot provider quotes (no watchlist change); ticks arrive over the market-data SSE stream"""
+        body = request.json
+        if not isinstance(body, dict):
+            response.status = 400
+            return {"error": "Request body must be a JSON object"}
+        try:
+            return {"results": self.market_data_requester.request_quotes(body)}
+        except ValueError as e:
+            response.status = 400
+            return {"error": str(e)}

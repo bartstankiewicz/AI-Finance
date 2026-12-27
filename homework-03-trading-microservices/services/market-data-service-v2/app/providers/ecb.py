@@ -43,7 +43,7 @@ class ECBProvider(BaseProvider):
 
 class ECBForexProvider(ECBProvider):
     """Euro foreign exchange reference rate (EXR), symbol 'EUR/XXX' e.g. 'EUR/USD', 'EUR/PLN'"""
-    ASSET_CLASS = "FOREX"
+    ASSET_CLASS = "FX"
 
     @classmethod
     def supports_symbol(cls, symbol):

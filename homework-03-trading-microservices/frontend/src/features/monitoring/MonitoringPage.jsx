@@ -3,6 +3,7 @@ import Panel from '../../components/Panel.jsx'
 import StatusBadge from '../../components/StatusBadge.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
+import { NoMatches } from '../../components/TableFilters.jsx'
 import ServiceStatusCards from '../../components/ServiceStatusCards.jsx'
 import useServiceStatus, { MONITORING_SERVICE_ID } from '../../hooks/useServiceStatus.js'
 import usePersistentState from '../../hooks/usePersistentState.js'
@@ -18,8 +19,8 @@ export default function MonitoringPage() {
   const selected = monitored.find((row) => row.id === selectedId)
 
   const columns = [
-    { key: 'label', label: 'Service', sortable: true },
-    { key: 'status', label: 'Status', sortable: true, format: (v) => <StatusBadge status={v} /> },
+    { key: 'label', label: 'Service', sortable: true, filter: 'text' },
+    { key: 'status', label: 'Status', sortable: true, filter: 'prefix', format: (v) => <StatusBadge status={v} /> },
     { key: 'response_time_ms', label: 'Response Time', sortable: true, numeric: true, format: (v) => `${Math.round(v)} ms` },
     {
       key: 'details',
@@ -59,10 +60,13 @@ export default function MonitoringPage() {
           rows={table.rows}
           rowKey="id"
           sort={table.sort}
-          onSort={table.toggleSort}
+          onSortChange={table.setSort}
+          filters={table.filters}
+          onFilterChange={table.setFilter}
           loading={streamStatus === 'CONNECTING'}
           emptyMessage={
-            streamStatus === 'RECONNECTING' ? 'Monitoring feed unavailable – service status unknown.'
+            Object.values(table.filters).some(Boolean) && monitored.length > 0 ? <NoMatches onClear={() => table.setFilters({})} />
+              : streamStatus === 'RECONNECTING' ? 'Monitoring feed unavailable – service status unknown.'
               : 'No health checks reported yet.'
           }
         />

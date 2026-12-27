@@ -121,6 +121,8 @@ class BlotterRepository:
                     "close_reason": record.close_reason,
                     "is_settled": record.is_settled,
                     "market_data_source": record.market_data_source,
+                    "source": record.source,
+                    "price_timestamp": record.price_timestamp.isoformat() if record.price_timestamp else None,
                     "fair_value": float(cached["fair_value"]) if cached else 0.0,
                     "unrealized_pnl": float(cached["unrealized_pnl"]) if cached else 0.0,
                     "realized_pnl": float(cached["realized_pnl"]) if cached else 0.0,
