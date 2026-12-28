@@ -8,8 +8,10 @@ import structlog
 from action_client import TradeActionUnavailable
 from book_client import BooksUnavailable
 from config import (
-    BOND_COUPON_RATE_RANGE, BOND_MATURITY_YEARS_RANGE,
+    BOND_COUPON_RATE_RANGE, BOND_MATURITY_YEARS_RANGE, BOND_PAYMENTS_PER_YEAR,
     FUTURES_DIVIDEND_YIELD_RANGE, FUTURES_EXPIRY_MONTHS, FUTURES_RISK_FREE_RATE,
+    IRS_CURVE_PROVIDERS, IRS_DISCOUNT_CURVES, IRS_FIXED_RATE_RANGE, IRS_FORWARD_CURVES, IRS_MATURITY_YEARS,
+    IRS_PAYMENTS_PER_YEAR, IRS_SIDE_BY_DIRECTION,
     OPTION_DEFAULT_CONTRACT_SIZE, OPTION_DIVIDEND_YIELD, OPTION_EXPIRY_MONTHS, OPTION_PREMIUM_RATE,
     OPTION_RATE_CURVES, OPTION_TYPES, OPTION_VOLATILITY,
     TICKET_ASSET_CLASSES, TICKET_BOND_CURVES,
@@ -19,8 +21,10 @@ from config import (
 from market_data_client import LIVE, MarketDataUnavailable
 from shared.trading_shared.audit import AuditEventType, log_audit_error
 
-TEXT_FIELDS = ("asset_class", "symbol", "side", "trade_currency", "market_data_source", "expiry_tenor", "option_type")
-NUMERIC_FIELDS = ("quantity", "maturity_years", "coupon_rate", "face_value", "dividend_yield", "futures_price", "strike", "contract_size")
+TEXT_FIELDS = ("asset_class", "symbol", "side", "trade_currency", "market_data_source", "expiry_tenor", "option_type",
+               "direction", "discount_curve", "forward_curve")
+NUMERIC_FIELDS = ("quantity", "maturity_years", "coupon_rate", "face_value", "dividend_yield", "futures_price", "strike",
+                  "contract_size", "notional", "fixed_rate", "payments_per_year")
 TICKET_REQUIRED_FIELDS = ("book_id", "asset_class", "symbol", "side", "quantity", "trade_currency", "market_data_source")
 
 
@@ -32,14 +36,14 @@ def is_positive_number(value):
     return is_finite_number(value) and value > 0
 
 
-def calculate_bond_pv(face_value, coupon_rate, yield_rates):
-    """PV of one bond unit; yield_rates[t-1] discounts the year-t cash flow (same formula as pricing-service)"""
-    annual_coupon = face_value * coupon_rate
-    maturity_years = len(yield_rates)
+def calculate_bond_pv(face_value, coupon_rate, yield_rates, payments_per_year=1):
+    """PV of one bond unit; yield_rates[k-1] discounts period k at t = k / payments_per_year (same as pricing-service)"""
+    period_coupon = face_value * coupon_rate / payments_per_year
+    total_periods = len(yield_rates)
     pv = 0.0
-    for year, yield_rate in enumerate(yield_rates, start=1):
-        cash_flow = annual_coupon + (face_value if year == maturity_years else 0.0)
-        pv += cash_flow / (1 + yield_rate) ** year
+    for period, yield_rate in enumerate(yield_rates, start=1):
+        cash_flow = period_coupon + (face_value if period == total_periods else 0.0)
+        pv += cash_flow / (1 + yield_rate) ** (period / payments_per_year)
     return pv
 
 
@@ -101,6 +105,9 @@ class TradeTicketValidation:
         self.reject_trade(ticket, message, error_cls=TradeTicketUnavailable)
 
     def validate_ticket(self, ticket):
+        if ticket.get("asset_class") == "IRS":
+            self.validate_irs_fields(ticket)
+
         for field in TICKET_REQUIRED_FIELDS:
             if ticket.get(field) in (None, ""):
                 self.reject_trade(ticket, f"Missing required field: {field}")
@@ -122,7 +129,7 @@ class TradeTicketValidation:
         elif ticket["asset_class"] == "EUROPEAN_OPTION":
             self._require_choice(ticket, "market_data_source", TICKET_OPTION_PROVIDERS)
             self.validate_option_fields(ticket)
-        else:
+        elif ticket["asset_class"] != "IRS":
             self._require_choice(ticket, "market_data_source", TICKET_PROVIDERS)
 
         symbol = ticket["symbol"]
@@ -134,8 +141,8 @@ class TradeTicketValidation:
         self.validate_book(ticket)
 
     def validate_bond_fields(self, ticket):
-        """Validate bond-specific fields (maturity_years, coupon_rate, face_value) before submission"""
-        for field in ("maturity_years", "coupon_rate", "face_value"):
+        """Validate bond-specific fields (maturity_years, coupon_rate, face_value, payments_per_year) before submission"""
+        for field in ("maturity_years", "coupon_rate", "face_value", "payments_per_year"):
             if ticket.get(field) in (None, ""):
                 self.reject_trade(ticket, f"Missing required bond field: {field}")
             if not is_finite_number(ticket[field]):
@@ -151,6 +158,7 @@ class TradeTicketValidation:
             self.reject_trade(ticket, f"coupon_rate must be within [{min_coupon}, {max_coupon}] (decimal, e.g. 0.05)")
         if ticket["face_value"] <= 0:
             self.reject_trade(ticket, f"face_value must be positive, got: {ticket['face_value']!r}")
+        self._require_choice(ticket, "payments_per_year", BOND_PAYMENTS_PER_YEAR)
 
     def validate_futures_fields(self, ticket):
         """Validate equity futures fields (expiry_tenor, dividend_yield, futures_price) before submission"""
@@ -175,6 +183,29 @@ class TradeTicketValidation:
             self.reject_trade(ticket, f"strike must be a positive number, got: {ticket['strike']!r}")
         if not is_positive_number(ticket["contract_size"]):
             self.reject_trade(ticket, f"contract_size must be a positive number, got: {ticket['contract_size']!r}")
+
+    def validate_irs_fields(self, ticket):
+        """Validate interest rate swap fields, including the discount / forward curves chosen by the trader"""
+        currency = ticket.get("trade_currency")
+        if currency not in IRS_DISCOUNT_CURVES:
+            self.reject_trade(ticket, f"IRS can be traded only in {list(IRS_DISCOUNT_CURVES)} "
+                                      f"(currencies with an official term curve), got: {currency!r}")
+        for field in ("direction", "notional", "fixed_rate", "maturity_years", "payments_per_year",
+                      "discount_curve", "forward_curve"):
+            if ticket.get(field) in (None, ""):
+                self.reject_trade(ticket, f"Missing required IRS field: {field}")
+        self._require_choice(ticket, "direction", IRS_SIDE_BY_DIRECTION)
+        if not is_positive_number(ticket["notional"]):
+            self.reject_trade(ticket, f"notional must be a positive number, got: {ticket['notional']!r}")
+        low, high = IRS_FIXED_RATE_RANGE
+        if not is_finite_number(ticket["fixed_rate"]) or not low <= ticket["fixed_rate"] <= high:
+            self.reject_trade(ticket, f"fixed_rate must be within [{low}, {high}] (decimal, e.g. 0.0425)")
+        for field, choices in (("maturity_years", IRS_MATURITY_YEARS), ("payments_per_year", IRS_PAYMENTS_PER_YEAR)):
+            if not is_finite_number(ticket[field]):
+                self.reject_trade(ticket, f"{field} must be a number, got: {ticket[field]!r}")
+            self._require_choice(ticket, field, choices)
+        self._require_choice(ticket, "discount_curve", IRS_DISCOUNT_CURVES[currency])
+        self._require_choice(ticket, "forward_curve", IRS_FORWARD_CURVES[currency])
 
     def validate_book(self, ticket):
         """The book must exist, be active and accept the trade's asset class (EQUITY_BOOK takes no FX trades)"""
@@ -206,7 +237,7 @@ class TradeTicketValidation:
             yield_rate = quote.get("yield")
             if not is_finite_number(yield_rate) or yield_rate <= -1:
                 self.reject_trade(ticket, f"{source} returned no valid yield for {ticket['trade_currency']}")
-        else:
+        elif ticket["asset_class"] != "IRS":
             if not is_positive_number(quote.get("spot")):
                 self.reject_trade(ticket, f"{source} returned no valid price for {symbol}")
         currency = quote.get("currency")
@@ -236,6 +267,7 @@ class TradeTicketService:
             "providers": list(TICKET_PROVIDERS),
             "bond_providers": list(TICKET_BOND_PROVIDERS),
             "bond_curves": {currency: provider for (provider, currency) in TICKET_BOND_CURVES},
+            "bond_payments_per_year": list(BOND_PAYMENTS_PER_YEAR),
             "futures_providers": list(TICKET_FUTURES_PROVIDERS),
             "futures_expiry_tenors": list(FUTURES_EXPIRY_MONTHS),
             "futures_risk_free_rate": FUTURES_RISK_FREE_RATE,
@@ -247,6 +279,13 @@ class TradeTicketService:
             "option_premium_rate": OPTION_PREMIUM_RATE,
             "option_default_contract_size": OPTION_DEFAULT_CONTRACT_SIZE,
             "option_rate_curves": dict(OPTION_RATE_CURVES),
+            "irs_discount_curves": {currency: list(curves) for currency, curves in IRS_DISCOUNT_CURVES.items()},
+            "irs_forward_curves": {currency: list(curves) for currency, curves in IRS_FORWARD_CURVES.items()},
+            "irs_curve_providers": dict(IRS_CURVE_PROVIDERS),
+            "irs_directions": list(IRS_SIDE_BY_DIRECTION),
+            "irs_maturity_years": list(IRS_MATURITY_YEARS),
+            "irs_payments_per_year": list(IRS_PAYMENTS_PER_YEAR),
+            "irs_fixed_rate_range": list(IRS_FIXED_RATE_RANGE),
         }
 
     @staticmethod
@@ -267,6 +306,16 @@ class TradeTicketService:
         # One option trade = one contract; position size is contract_size
         if ticket["asset_class"] == "EUROPEAN_OPTION":
             ticket["quantity"] = 1.0
+        if ticket["asset_class"] == "BOND" and ticket.get("payments_per_year") in (None, ""):
+            ticket["payments_per_year"] = 1.0
+        # One swap = one contract of `notional`; symbol, side and curve provider follow from the swap fields
+        if ticket["asset_class"] == "IRS":
+            currency, direction = ticket["trade_currency"], ticket["direction"]
+            ticket["quantity"] = 1.0
+            ticket["side"] = IRS_SIDE_BY_DIRECTION.get(direction) if isinstance(direction, str) else None
+            ticket["market_data_source"] = IRS_CURVE_PROVIDERS.get(currency) if isinstance(currency, str) else None
+            if isinstance(currency, str) and is_finite_number(ticket["maturity_years"]):
+                ticket["symbol"] = f"{currency}_IRS_{ticket['maturity_years']:g}Y"
         ticket["client_request_id"] = f"ticket-{uuid.uuid4()}"
         return ticket
 
@@ -277,7 +326,12 @@ class TradeTicketService:
         try:
             if ticket["asset_class"] == "BOND":
                 quote = self.market_data.get_bond_quote(
-                    ticket["market_data_source"], ticket["trade_currency"], int(round(ticket["maturity_years"])))
+                    ticket["market_data_source"], ticket["trade_currency"],
+                    int(round(ticket["maturity_years"])), int(round(ticket["payments_per_year"])),
+                )
+            elif ticket["asset_class"] == "IRS":
+                quote = self.market_data.get_irs_curves_quote(
+                    ticket["trade_currency"], (ticket["discount_curve"], ticket["forward_curve"]))
             else:
                 quote = self.market_data.get_quote(ticket["market_data_source"], ticket["asset_class"], ticket["symbol"])
         except MarketDataUnavailable as exc:
@@ -307,11 +361,14 @@ class TradeTicketService:
             "trade_currency", "market_data_source", "price_timestamp", "trade_date",
         ]
         if ticket["asset_class"] == "BOND":
-            response_fields.extend(("maturity_years", "coupon_rate", "face_value"))
+            response_fields.extend(("maturity_years", "coupon_rate", "face_value", "payments_per_year"))
         elif ticket["asset_class"] == "FUTURES":
             response_fields.extend(("instrument_id", "expiry_date", "dividend_yield"))
         elif ticket["asset_class"] == "EUROPEAN_OPTION":
             response_fields.extend(("instrument_id", "option_type", "strike", "contract_size", "expiry_date", "volatility", "dividend_yield"))
+        elif ticket["asset_class"] == "IRS":
+            response_fields.extend(("instrument_id", "notional", "fixed_rate", "maturity_years", "payments_per_year",
+                                    "direction", "discount_curve", "forward_curve"))
         return {key: action[key] for key in response_fields}
 
     @staticmethod
@@ -335,11 +392,13 @@ class TradeTicketService:
         }
         if ticket["asset_class"] == "BOND":
             maturity_years = int(round(ticket["maturity_years"]))
+            payments_per_year = int(round(ticket["payments_per_year"]))
             action["maturity_years"] = maturity_years
             action["coupon_rate"] = ticket["coupon_rate"]
             action["face_value"] = ticket["face_value"]
+            action["payments_per_year"] = payments_per_year
             action["trade_price"] = round(
-                calculate_bond_pv(ticket["face_value"], ticket["coupon_rate"], quote["yields"]), 4
+                calculate_bond_pv(ticket["face_value"], ticket["coupon_rate"], quote["yields"], payments_per_year), 4
             )
             action["trade_metadata"].update({
                 "yield": quote.get("yield"),
@@ -403,6 +462,19 @@ class TradeTicketService:
                 "model_price": model_price,
                 "break_even": break_even,
             })
+        elif ticket["asset_class"] == "IRS":
+            payments_per_year = int(ticket["payments_per_year"])
+            action["instrument_id"] = (f"{ticket['symbol']}_{payments_per_year}PA"
+                                       f"_{ticket['discount_curve']}_{ticket['forward_curve']}")
+            action["notional"] = ticket["notional"]
+            action["fixed_rate"] = ticket["fixed_rate"]
+            action["maturity_years"] = int(ticket["maturity_years"])
+            action["payments_per_year"] = payments_per_year
+            action["direction"] = ticket["direction"]
+            action["discount_curve"] = ticket["discount_curve"]
+            action["forward_curve"] = ticket["forward_curve"]
+            action["trade_price"] = ticket["fixed_rate"]
+            action["trade_metadata"]["curves_as_of"] = quote["as_of_dates"]
         else:
             action["trade_price"] = quote["spot"]
         return action

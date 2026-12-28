@@ -3,6 +3,7 @@ export const MAX_SYMBOL_LENGTH = 32
 const SYMBOL_PATTERN = /^[A-Z0-9][A-Z0-9./:_-]*$/
 export const BOND_MATURITY_YEARS_RANGE = [1, 50]
 export const BOND_COUPON_RATE_PCT_RANGE = [0, 50]
+export const BOND_PAYMENTS_PER_YEAR = [1, 2, 4, 12]
 export const FUTURES_DIVIDEND_YIELD_PCT_RANGE = [0, 20]
 
 export const PROVIDER_LABELS = {
@@ -18,17 +19,53 @@ export const providerLabel = (source) => PROVIDER_LABELS[source] ?? source
 export const supportsAssetClass = (provider, assetClass) =>
   Boolean(provider?.enabled && provider.asset_classes?.includes(assetClass))
 
-// Same PV formula as FixedIncomePnLService.calculate_pv; yieldRates[t-1] discounts the year-t cash flow
-export function calculateBondPv(faceValue, couponRate, yieldRates) {
-  const years = yieldRates.length
+// Detailed period-by-period cash flow & discounting schedule for one bond unit (same formula as FixedIncomePnLService)
+export function buildBondSchedule(faceValue, couponRate, yieldEntries, paymentsPerYear = 1) {
+  const totalPeriods = yieldEntries.length
   const annualCoupon = faceValue * couponRate
-  let pv = 0
-  yieldRates.forEach((yieldRate, index) => {
-    const year = index + 1
-    const cashFlow = annualCoupon + (year === years ? faceValue : 0)
-    pv += cashFlow / (1 + yieldRate) ** year
+  const periodCoupon = annualCoupon / paymentsPerYear
+  let cumulativePrice = 0
+  let totalCashFlow = 0
+
+  const rows = yieldEntries.map((entry, index) => {
+    const period = index + 1
+    const timeYears = period / paymentsPerYear
+    const yieldRate = typeof entry === 'number' ? entry : entry.rate
+    const yieldMethod = typeof entry === 'object' && entry != null ? entry.method : null
+    const isMaturity = period === totalPeriods
+    const cashFlow = periodCoupon + (isMaturity ? faceValue : 0)
+    const growthFactor = (1 + yieldRate) ** timeYears
+    const discountFactor = 1 / growthFactor
+    const presentValue = cashFlow * discountFactor
+    cumulativePrice += presentValue
+    totalCashFlow += cashFlow
+    return {
+      period,
+      time_years: timeYears,
+      yield_rate: yieldRate,
+      yield_method: yieldMethod,
+      cash_flow: cashFlow,
+      growth_factor: growthFactor,
+      discount_factor: discountFactor,
+      present_value: presentValue,
+      cumulative_price: cumulativePrice,
+      is_maturity: isMaturity,
+    }
   })
-  return pv
+
+  return {
+    rows,
+    periodCoupon,
+    annualCoupon,
+    totalCashFlow,
+    price: cumulativePrice,
+    priceToParPct: faceValue > 0 ? (cumulativePrice / faceValue) * 100 : null,
+  }
+}
+
+// Same PV formula as FixedIncomePnLService.calculate_pv; yieldRates[k-1] discounts period k at t = k / paymentsPerYear
+export function calculateBondPv(faceValue, couponRate, yieldRates, paymentsPerYear = 1) {
+  return buildBondSchedule(faceValue, couponRate, yieldRates, paymentsPerYear).price
 }
 
 // Expiry of a futures tenor ('3M'..'12M') opened today: same day N months later (clamped to month end), T = days / 365
@@ -116,14 +153,56 @@ export function interpolateRate(points, targetYears) {
   return null
 }
 
+// Yield for a bond cash-flow time: exact curve tenor, linearly interpolated inside, or flat-extrapolated at curve ends
+export function resolveBondYield(points, targetYears) {
+  if (!points?.length) return null
+  const exact = points.find((p) => Math.abs(p.years - targetYears) < 1e-9)
+  if (exact) return { rate: exact.rate, method: 'CURVE' }
+  if (targetYears < points[0].years) return { rate: points[0].rate, method: 'EXTRAPOLATED' }
+  if (targetYears > points[points.length - 1].years) {
+    return { rate: points[points.length - 1].rate, method: 'EXTRAPOLATED' }
+  }
+  const rate = interpolateRate(points, targetYears)
+  return rate != null ? { rate, method: 'INTERPOLATED' } : null
+}
+
+// IRS fields (same rules as TradeTicketValidation.validate_irs_fields); rateCurves = market-data discount / forward curves
+function validateIrs(form, options, rateCurves, errors) {
+  const discountCurves = options.irs_discount_curves?.[form.trade_currency]
+  if (!discountCurves) {
+    errors.trade_currency = `IRS can be traded only in ${Object.keys(options.irs_discount_curves ?? {}).join(', ')}.`
+    return
+  }
+  if (!options.irs_directions?.includes(form.direction)) errors.direction = 'Choose a direction.'
+
+  const notional = Number(form.notional)
+  if (!form.notional || !Number.isFinite(notional) || notional <= 0) errors.notional = 'Notional must be a positive number.'
+
+  const fixedPct = Number(form.fixed_rate)
+  const [minRate, maxRate] = (options.irs_fixed_rate_range ?? [-0.05, 0.2]).map((rate) => rate * 100)
+  if (form.fixed_rate === '' || form.fixed_rate == null || !Number.isFinite(fixedPct) || fixedPct < minRate || fixedPct > maxRate) {
+    errors.fixed_rate = `Fixed rate must be between ${minRate}% and ${maxRate}%.`
+  }
+
+  if (!options.irs_maturity_years?.includes(Number(form.maturity_years))) errors.maturity_years = 'Choose a maturity.'
+  if (!options.irs_payments_per_year?.includes(Number(form.payments_per_year))) errors.payments_per_year = 'Choose a payment frequency.'
+
+  const catalogs = { discount_curve: discountCurves, forward_curve: options.irs_forward_curves?.[form.trade_currency] ?? [] }
+  for (const [field, curveNames] of Object.entries(catalogs)) {
+    if (!curveNames.includes(form[field])) errors[field] = `Choose a ${form.trade_currency} curve.`
+    else if (!rateCurves?.[form[field]]) errors[field] = `${form[field]} has no data yet – press Refresh Curves.`
+  }
+}
+
 // Returns { field: message } - empty object = valid
-export function validateTicket(form, { book, options, assetClasses, providers, curveSources, quote }) {
+export function validateTicket(form, { book, options, assetClasses, providers, curveSources, quote, rateCurves }) {
   const errors = {}
   const symbol = form.symbol.trim().toUpperCase()
   const quantity = Number(form.quantity)
   const isBond = form.asset_class === 'BOND'
   const isFutures = form.asset_class === 'FUTURES'
   const isOption = form.asset_class === 'EUROPEAN_OPTION'
+  const isIrs = form.asset_class === 'IRS'
 
   if (!form.book_id) errors.book_id = 'Choose a book.'
   else if (!book) errors.book_id = 'The selected book no longer exists.'
@@ -133,6 +212,11 @@ export function validateTicket(form, { book, options, assetClasses, providers, c
   else if (!assetClasses.includes(form.asset_class)) errors.asset_class = `${form.asset_class} cannot be traded from a ticket.`
   else if (book && book.expected_asset_class !== form.asset_class) {
     errors.asset_class = `Book ${book.name} accepts only ${book.expected_asset_class} trades.`
+  }
+
+  if (isIrs) {
+    validateIrs(form, options, rateCurves, errors)
+    return errors
   }
 
   if (!symbol) errors.symbol = 'Symbol is required.'
@@ -160,6 +244,11 @@ export function validateTicket(form, { book, options, assetClasses, providers, c
     const faceValue = Number(form.face_value)
     if (!form.face_value || !Number.isFinite(faceValue) || faceValue <= 0) {
       errors.face_value = 'Face value must be a positive number.'
+    }
+
+    const bondFreqs = options.bond_payments_per_year ?? BOND_PAYMENTS_PER_YEAR
+    if (!bondFreqs.includes(Number(form.payments_per_year || 1))) {
+      errors.payments_per_year = 'Choose a payment frequency.'
     }
   }
 
@@ -194,9 +283,7 @@ export function validateTicket(form, { book, options, assetClasses, providers, c
     if (!options.option_expiry_tenors?.includes(form.expiry_tenor)) errors.expiry_tenor = 'Choose time to expiry.'
   }
 
-  if (!optionisOption && !options.option_providers?.includes(form.market_data_source)) {
-    errors.market_data_source = `${providerLabel(form.market_data_source)} does not quote equity option underlyings.`
-  } else if (s.currencies.includes(form.trade_currency)) errors.trade_currency = 'Choose a currency.'
+  if (!options.currencies.includes(form.trade_currency)) errors.trade_currency = 'Choose a currency.'
   else if (quote?.currency && quote.currency !== form.trade_currency) {
     errors.trade_currency = `${providerLabel(quote.source)} quotes ${quote.symbol ?? quote.curve_name} in ${quote.currency}.`
   }
@@ -212,13 +299,15 @@ export function validateTicket(form, { book, options, assetClasses, providers, c
     }
   } else if (isFutures && !options.futures_providers?.includes(form.market_data_source)) {
     errors.market_data_source = `${providerLabel(form.market_data_source)} does not quote equity futures underlyings.`
+  } else if (isOption && !options.option_providers?.includes(form.market_data_source)) {
+    errors.market_data_source = `${providerLabel(form.market_data_source)} does not quote equity option underlyings.`
   } else if (providers && !supportsAssetClass(providers.find((p) => p.source === form.market_data_source), form.asset_class)) {
     errors.market_data_source = `${providerLabel(form.market_data_source)} does not quote ${form.asset_class}.`
   }
 
   if (!errors.symbol && !errors.market_data_source) {
     if (isBond) {
-      if (!quote || quote.yield == null) errors.quote = 'No yield curve data for this maturity – change maturity years or press Refresh Curves.'
+      if (!quote || quote.yield == null) errors.quote = 'No yield curve data yet – press Refresh Curves.'
       else if (quote.status !== 'LIVE') {
         errors.quote = `${providerLabel(quote.source)} curve is ${quote.status}${quote.error ? ` (${quote.error})` : ''} – trading is not possible.`
       }

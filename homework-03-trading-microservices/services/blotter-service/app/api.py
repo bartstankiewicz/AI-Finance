@@ -49,8 +49,14 @@ class BlotterServiceApi(Bottle):
         return self.blotter_repository.get_trades_valuations(trade_id)
 
     def get_trades_audit_logs(self, trade_id):
-        """Get trade audit logs by trade_id"""
-        return self.blotter_repository.get_trades_audit_logs(trade_id)
+        """Get a page of trade audit logs by trade_id"""
+        try:
+            limit = int(request.query.get('limit', 30)) # type: ignore[attr-defined]
+            offset = int(request.query.get('offset', 0)) # type: ignore[attr-defined]
+        except ValueError:
+            response.status = 400
+            return {"error": "limit and offset must be integers"}
+        return self.blotter_repository.get_trades_audit_logs(trade_id, max(1, min(limit, 200)), max(0, offset))
 
     def get_recent_errors(self):
         """ERROR audit logs from all services within the last N minutes"""

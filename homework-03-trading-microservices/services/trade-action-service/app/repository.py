@@ -70,6 +70,8 @@ class TradeActionRepository:
                  fixed_rate=trade_data.get("fixed_rate"),
                  payments_per_year=trade_data.get("payments_per_year"),
                  direction=trade_data.get("direction"),
+                 discount_curve=trade_data.get("discount_curve"),
+                 forward_curve=trade_data.get("forward_curve"),
                  expiry_date=trade_data.get("expiry_date"),
                  dividend_yield=trade_data.get("dividend_yield"),
                  contract_size=trade_data.get("contract_size"),

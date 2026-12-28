@@ -69,7 +69,10 @@ How the series are built:
 - **rolling window**: last `ALPHA_BETA_WINDOW = 100` observations per book; alpha/beta are shown once the window
   is full (100 observations, ~17 min at 10 s ticks) and the benchmark variance is non-zero;
 - alpha is a mean return **per observation** (shown in %), not annualized;
-- series live in memory - a pricing-service restart starts a new window.
+- series live in memory, but at startup the window is **backfilled from the DB**: the last `ALPHA_BETA_WINDOW + 1`
+  stored benchmark ticks (`MarketDataSpotPrices`) paired with each book's stored `LIVE` valuations right after
+  every tick (`Valuations`). A book with enough history shows alpha/beta immediately after a restart; a new book
+  still collects its own observations.
 
 | Variable | Default |
 |---|---|

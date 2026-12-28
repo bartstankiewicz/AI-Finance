@@ -71,6 +71,24 @@ class MarketDataRepository:
         self.log.info("latest_curves_loaded", count=len(rows))
         return rows
 
+    def latest_derived_curves(self, curve_names):
+        """Last stored discount / forward curve (raw_payload) per curve_name"""
+        ranked = (
+            select(
+                MarketDataCurves.raw_payload,
+                func.row_number().over(
+                    partition_by=MarketDataCurves.curve_name,
+                    order_by=MarketDataCurves.event_id.desc(),
+                ).label("rn"),
+            )
+            .where(MarketDataCurves.curve_type.in_(("DISCOUNT_CURVE", "FORWARD_CURVE")),
+                   MarketDataCurves.curve_name.in_(curve_names),
+                   MarketDataCurves.event_id.isnot(None))
+            .subquery()
+        )
+        with SessionFactory() as session:
+            return session.execute(select(ranked.c.raw_payload).where(ranked.c.rn == 1)).scalars().all()
+
     def add(self, event):
         with self._lock:
             self._buffer.append(event)
@@ -93,10 +111,10 @@ class MarketDataRepository:
                     session.add(MarketDataCurves(
                         event_id=point["event_id"],
                         curve_name=point["curve_name"],
-                        curve_type=point["event_type"],
+                        curve_type=point.get("curve_type") or point["event_type"],  # derived curve or CURVE_POINT
                         currency=point["currency"],
-                        tenors=[point["tenor"]],
-                        rates=[point["rate"]],
+                        tenors=point["tenors"] if "tenors" in point else [point["tenor"]],
+                        rates=point["rates"] if "rates" in point else [point["rate"]],
                         event_time=point["received_at"],
                         raw_payload=point,
                     ))

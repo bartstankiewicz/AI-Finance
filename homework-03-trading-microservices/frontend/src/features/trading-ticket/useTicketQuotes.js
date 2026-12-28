@@ -48,15 +48,16 @@ export default function useTicketQuotes(assetClass, symbol, sources, providers) 
         return { ...base, status: waiting, error: waiting === 'NO_QUOTE' ? 'Press Get Quotes' : null }
       }
       const age = now - parseTimestamp(tick.timestamp)
-      const stale = age > QUOTE_LIVE_AFTER_MS
+      // Exchange hours from the scheduler also mark a fresh closing quote as STALE; the quoted symbol need not be subscribed
+      const closed = (provider?.closed_asset_classes?.includes(assetClass) || provider?.market_closed?.includes(`${assetClass}:${symbol}`)) ?? false
+      const stale = closed || age > QUOTE_LIVE_AFTER_MS
       return {
         ...base,
         status: stale ? 'STALE' : 'LIVE',
-        error: stale ? 'Quote older than 15 min – market closed or delayed feed' : null,
+        error: closed ? 'Market is closed' : stale ? 'Quote is delayed' : null,
         spot: tick.spot,
         currency: tick.currency,
         timestamp: tick.timestamp,
-        age_seconds: Math.max(0, Math.round(age / 1000)),
       }
     })
   }, [assetClass, symbol, sources, providers, checks, latest, now])

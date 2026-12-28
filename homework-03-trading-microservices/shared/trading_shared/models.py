@@ -58,6 +58,8 @@ class Trades(Base):
     fixed_rate: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     payments_per_year: Mapped[Optional[int]] = mapped_column(Numeric, nullable=True)
     direction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    discount_curve: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    forward_curve: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     dividend_yield: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     contract_size: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)

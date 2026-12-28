@@ -41,6 +41,20 @@ def interpolate_rate(curve_points, target_years):
     return None
 
 
+def bond_curve_rate(curve_points, target_years):
+    """Curve yield at target_years: exact, linearly interpolated, or flat-extrapolated at curve ends"""
+    if not curve_points:
+        return None
+    if target_years <= curve_points[0]["tenor_years"]:
+        return curve_points[0]["rate"]
+    if target_years >= curve_points[-1]["tenor_years"]:
+        return curve_points[-1]["rate"]
+    for point in curve_points:
+        if math.isclose(point["tenor_years"], target_years, abs_tol=1e-9):
+            return point["rate"]
+    return interpolate_rate(curve_points, target_years)
+
+
 class MarketDataUnavailable(Exception):
     """The market-data stream is disconnected, so no quote can be trusted"""
 
@@ -155,10 +169,11 @@ class MarketDataClient:
         with self.lock:
             return self.curves.get(curve_name)
 
-    def get_bond_quote(self, source, currency, maturity_years):
-        """Curve yields for each year up to the bond's maturity (missing tenors linearly interpolated):
+    def get_bond_quote(self, source, currency, maturity_years, payments_per_year=1):
+        """Curve yields for each cash-flow period up to maturity (interpolated inside, flat-extrapolated at ends):
         {source, asset_class, currency, yields, yield (at maturity), status, ...}"""
         tenor = f"{maturity_years}Y"
+        total_periods = maturity_years * payments_per_year
         with self.lock:
             connected = self.connection_status == "CONNECTED"
             curve_name = TICKET_BOND_CURVES.get((source, currency))
@@ -170,11 +185,11 @@ class MarketDataClient:
                     "status": NO_QUOTE, "error": f"{source} does not publish a yield curve for {currency}"}
         curve = sorted(({"tenor_years": tenor_to_years(p["tenor"]), "rate": p["rate"]} for p in points),
                        key=lambda p: p["tenor_years"])
-        yields = [interpolate_rate(curve, year) for year in range(1, maturity_years + 1)]
+        yields = [bond_curve_rate(curve, period / payments_per_year) for period in range(1, total_periods + 1)]
         if not points or None in yields:
             return {"source": source, "asset_class": "BOND", "currency": currency, "curve_name": curve_name,
                     "tenor": tenor, "status": NO_QUOTE,
-                    "error": f"{source} {currency} yield curve does not cover {tenor} yet"}
+                    "error": f"no {source} {currency} yield curve data yet - refresh curves"}
         latest = max(points, key=lambda p: p.get("received_at") or "")
         return {
             "source": source,
@@ -189,6 +204,29 @@ class MarketDataClient:
             "received_at": latest.get("received_at"),
             "status": LIVE,
             "error": None,
+        }
+
+    def get_irs_curves_quote(self, currency, curve_names):
+        """Availability of the chosen discount / forward CURVE events: LIVE when both were received;
+        timestamp = latest received_at, as_of_dates per curve"""
+        with self.lock:
+            connected = self.connection_status == "CONNECTED"
+            curves = {name: self.curves.get(name) for name in curve_names}
+        if not connected:
+            raise MarketDataUnavailable("market data stream is disconnected")
+        missing = [name for name, curve in curves.items() if not curve]
+        if missing:
+            return {"asset_class": "IRS", "currency": currency, "status": NO_QUOTE,
+                    "error": f"no data for {', '.join(missing)} yet - refresh curves"}
+        latest = max(curve.get("received_at") or "" for curve in curves.values()) or None
+        return {
+            "asset_class": "IRS",
+            "currency": currency,
+            "status": LIVE,
+            "error": None,
+            "as_of_dates": {name: curve.get("as_of_date") for name, curve in curves.items()},
+            "timestamp": latest,
+            "received_at": latest,
         }
 
     def get_option_risk_free_rate(self, currency, time_years):

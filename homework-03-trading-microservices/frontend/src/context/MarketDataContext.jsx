@@ -85,6 +85,8 @@ export function MarketDataProvider({ children }) {
 
   // Bond yield curves: { 'CURVE_NAME:TENOR': CURVE_POINT }, updated from GET /curves and live CURVE_POINT SSE events
   const [curves, setCurves] = useState({})
+  // Discount / forward curves built by market-data: { curve_name: CURVE event }
+  const [rateCurves, setRateCurves] = useState({})
   const [curveSources, setCurveSources] = useState(null)
   const [curvesError, setCurvesError] = useState(null)
   const [bondWatchlist, setBondWatchlist] = usePersistentState('marketData.bondWatchlist', [], localStorage)
@@ -92,8 +94,9 @@ export function MarketDataProvider({ children }) {
   const loadCurves = useCallback(
     () =>
       getCurves()
-        .then(({ curves: nextCurves, sources }) => {
+        .then(({ curves: nextCurves, derived, sources }) => {
           setCurves((prev) => ({ ...prev, ...nextCurves }))
+          setRateCurves((prev) => ({ ...prev, ...derived }))
           setCurveSources(sources)
           setCurvesError(null)
         })
@@ -152,6 +155,12 @@ export function MarketDataProvider({ children }) {
         }))
       }
 
+      // source_curve marks v2 discount / forward curves (the v1 simulator's CURVE events have none)
+      const derivedCurves = events.filter((e) => e.event_type === 'CURVE' && e.source_curve)
+      if (derivedCurves.length > 0) {
+        setRateCurves((prev) => ({ ...prev, ...Object.fromEntries(derivedCurves.map((c) => [c.curve_name, c])) }))
+      }
+
       const ticks = events.filter((e) => !NON_TICK_EVENTS.includes(e.event_type))
       if (ticks.length === 0) return
 
@@ -198,6 +207,7 @@ export function MarketDataProvider({ children }) {
   const curveData = useMemo(
     () => ({
       curves,
+      rateCurves,
       sources: curveSources,
       error: curvesError,
       bondWatchlist,
@@ -206,7 +216,7 @@ export function MarketDataProvider({ children }) {
         setBondWatchlist((prev) => (prev.some((w) => curveKey(w) === curveKey(item)) ? prev : [...prev, item])),
       removeBond: (item) => setBondWatchlist((prev) => prev.filter((w) => curveKey(w) !== curveKey(item))),
     }),
-    [curves, curveSources, curvesError, bondWatchlist, loadCurves, setBondWatchlist],
+    [curves, rateCurves, curveSources, curvesError, bondWatchlist, loadCurves, setBondWatchlist],
   )
 
   return (
@@ -229,5 +239,5 @@ export const useMarketStream = () => useContext(MarketStreamContext)
 // { watchlist: [{ asset_class, symbol, source }], error, add(item), remove(item) }
 export const useWatchlist = () => useContext(WatchlistContext)
 
-// { curves, sources, error, bondWatchlist, reloadCurves, addBond, removeBond }
+// { curves, rateCurves, sources, error, bondWatchlist, reloadCurves, addBond, removeBond }
 export const useCurves = () => useContext(CurvesContext)

@@ -29,7 +29,8 @@ class SseHub:
         self._ids = itertools.count(last_event_id + 1)
         self._clients = []              # (queue, source filter or None)
         self._latest = {}
-        self._curves = {}               # curve_name -> last CURVE event
+        self._curves = {}               # (curve_name, tenor) -> last CURVE_POINT event
+        self._derived_curves = {}       # curve_name -> last discount / forward CURVE event
         self._history = {}
         self._history_size = history_size
         self.log = structlog.get_logger()
@@ -60,6 +61,27 @@ class SseHub:
         with self._lock:
             return {f"{name}:{tenor}": point for (name, tenor), point in sorted(self._curves.items())
                     if source is None or point["provider"] == source}
+
+    def curve_points(self, curve_name):
+        """Last CURVE_POINT per tenor of one curve"""
+        with self._lock:
+            return {tenor: point for (name, tenor), point in self._curves.items() if name == curve_name}
+
+    def publish_derived_curve(self, curve):
+        """Assign event_id + received_at to a discount / forward curve and fan it out; returns the CURVE dict"""
+        with self._lock:
+            event = {**curve, "event_id": next(self._ids), "received_at": datetime.now(timezone.utc).isoformat()}
+            self._derived_curves[event["curve_name"]] = event
+            clients = list(self._clients)
+        for client, source in clients:
+            if source is None or source == event["provider"]:
+                client.put(event)
+        return event
+
+    def derived_curves(self, source=None):
+        with self._lock:
+            return {name: curve for name, curve in sorted(self._derived_curves.items())
+                    if source is None or curve["provider"] == source}
 
     def publish(self, tick):
         """Assign event_id, fan out to SSE clients; returns the event (v1 tick dict)"""
@@ -98,7 +120,7 @@ class SseHub:
         client = entry[0]
         with self._lock:
             self._clients.append(entry)
-            replay = [event for event in (*self._curves.values(), *self._latest.values())
+            replay = [event for event in (*self._curves.values(), *self._derived_curves.values(), *self._latest.values())
                       if source is None or (event.get("source") or event.get("provider")) == source]
             active = len(self._clients)
         self.log.info("client_subscribed", active_clients=active, source=source)

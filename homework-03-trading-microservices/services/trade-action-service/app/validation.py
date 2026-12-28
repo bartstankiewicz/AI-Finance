@@ -7,12 +7,20 @@ import structlog
 from shared.trading_shared.audit import log_audit_error, AuditEventType
 
 IRS_SIDE_BY_DIRECTION = {"PAY_FIXED": "BUY", "RECEIVE_FIXED": "SELL"}
-IRS_CURRENCIES = ("USD", "EUR")  # currencies with an official term curve in market-data
+# currency -> market-data curves a swap may use (same catalog as pricing and trade-generation)
+IRS_CURVES = {
+    "discount_curve": {"USD": ("USD_TREASURY_DISCOUNT", "USD_SOFR_DISCOUNT"),
+                       "EUR": ("EUR_YIELD_DISCOUNT", "EUR_ESTR_DISCOUNT")},
+    "forward_curve": {"USD": ("USD_TREASURY_FORWARD", "USD_SOFR_FORWARD"),
+                      "EUR": ("EUR_YIELD_FORWARD", "EUR_ESTR_FORWARD")},
+}
+IRS_CURRENCIES = tuple(IRS_CURVES["discount_curve"])
 IRS_PAYMENTS_PER_YEAR = (1, 2, 4, 12)
 IRS_MAX_MATURITY_YEARS = 10
 IRS_FIXED_RATE_RANGE = (-0.05, 0.20)
 BOND_MATURITY_YEARS_RANGE = (1, 50)
 BOND_COUPON_RATE_RANGE = (0.0, 0.50)
+BOND_PAYMENTS_PER_YEAR = (1, 2, 4, 12)
 FUTURES_DIVIDEND_YIELD_RANGE = (0.0, 0.20)
 FUTURES_MAX_EXPIRY_DAYS = 366
 OPTION_DIVIDEND_YIELD_RANGE = (0.0, 0.20)
@@ -106,6 +114,11 @@ class TradeActionValidation:
         """Validate IRS-specific fields of an OPEN_TRADE action"""
         if action["trade_currency"] not in IRS_CURRENCIES:
             self.reject_trade(action, f"IRS currency must be one of {IRS_CURRENCIES}, got: {action['trade_currency']!r}")
+
+        for field, curves_by_currency in IRS_CURVES.items():
+            curve, allowed = action.get(field), curves_by_currency[action["trade_currency"]]
+            if curve is not None and curve not in allowed:
+                self.reject_trade(action, f"{field} must be one of {allowed}, got: {curve!r}")
 
         numeric_fields = ("notional", "fixed_rate", "maturity_years", "payments_per_year")
         for field in (*numeric_fields, "direction"):
@@ -217,6 +230,12 @@ class TradeActionValidation:
 
         if action["face_value"] <= 0:
             self.reject_trade(action, "face_value must be positive")
+
+        payments_per_year = action.get("payments_per_year")
+        if payments_per_year is not None:
+            if (isinstance(payments_per_year, bool) or not isinstance(payments_per_year, (int, float))
+                    or not math.isfinite(payments_per_year) or payments_per_year not in BOND_PAYMENTS_PER_YEAR):
+                self.reject_trade(action, f"Bond payments_per_year must be one of {BOND_PAYMENTS_PER_YEAR}")
 
     def validate_futures_fields(self, action):
         """Validate equity futures fields (expiry_date, dividend_yield) of an OPEN_TRADE action"""

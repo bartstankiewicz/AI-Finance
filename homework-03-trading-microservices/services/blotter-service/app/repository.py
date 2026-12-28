@@ -123,14 +123,44 @@ class BlotterRepository:
                     "market_data_source": record.market_data_source,
                     "source": record.source,
                     "price_timestamp": record.price_timestamp.isoformat() if record.price_timestamp else None,
+                    **self._irs_trade_fields(record),
                     "fair_value": float(cached["fair_value"]) if cached else 0.0,
                     "unrealized_pnl": float(cached["unrealized_pnl"]) if cached else 0.0,
                     "realized_pnl": float(cached["realized_pnl"]) if cached else 0.0,
-                    "total_pnl": float(cached["total_pnl"]) if cached else 0.0
+                    "total_pnl": float(cached["total_pnl"]) if cached else 0.0,
+                    **self._irs_valuation_fields(cached),
                 }
                 results.append(trade)
 
         return results
+
+    @staticmethod
+    def _irs_trade_fields(record):
+        return {
+            "direction": record.direction,
+            "notional": float(record.notional) if record.notional is not None else None,
+            "fixed_rate": float(record.fixed_rate) if record.fixed_rate is not None else None,
+            "maturity_years": float(record.maturity_years) if record.maturity_years is not None else None,
+            "payments_per_year": int(record.payments_per_year) if record.payments_per_year is not None else None,
+            "discount_curve": record.discount_curve,
+            "forward_curve": record.forward_curve,
+        }
+
+    @staticmethod
+    def _irs_valuation_fields(valuation):
+        if not valuation:
+            return {
+                "pv_fixed_leg": None,
+                "pv_floating_leg": None,
+                "par_rate": None,
+                "curves_as_of": None,
+            }
+        return {
+            "pv_fixed_leg": float(valuation["pv_fixed_leg"]) if valuation.get("pv_fixed_leg") is not None else None,
+            "pv_floating_leg": float(valuation["pv_floating_leg"]) if valuation.get("pv_floating_leg") is not None else None,
+            "par_rate": float(valuation["par_rate"]) if valuation.get("par_rate") is not None else None,
+            "curves_as_of": valuation.get("curves_as_of"),
+        }
 
     @staticmethod
     def _latest_stored_valuations(session, trade_ids):
@@ -151,6 +181,7 @@ class BlotterRepository:
 
         return {
             str(row.trade_id): {
+                **(row.valuation_payload or {}),
                 "fair_value": row.fair_value,
                 "unrealized_pnl": row.unrealized_pnl,
                 "realized_pnl": row.realized_pnl,
@@ -205,7 +236,10 @@ class BlotterRepository:
                     "side": trade.side,
                     "quantity": float(trade.quantity),
                     "trade_price": float(trade.trade_price),
-                    "status": trade.status
+                    "trade_currency": trade.trade_currency,
+                    "trade_date": trade.trade_date.isoformat() if trade.trade_date else None,
+                    "status": trade.status,
+                    **self._irs_trade_fields(trade),
                 },
                 "latest_valuation": {
                     "fair_value": float(latest_valuation["fair_value"]) if latest_valuation else 0.0,
@@ -213,6 +247,7 @@ class BlotterRepository:
                     "realized_pnl": float(latest_valuation["realized_pnl"]) if latest_valuation else 0.0,
                     "total_pnl": float(latest_valuation["total_pnl"]) if latest_valuation else 0.0,
                     "source": latest_valuation.get("source") if latest_valuation else None,
+                    **self._irs_valuation_fields(latest_valuation),
                 },
                 "valuation_history": valuation_history_results,
                 "audit_logs": audit_logs_results
@@ -237,11 +272,14 @@ class BlotterRepository:
 
         return results
 
-    def get_trades_audit_logs(self, trade_id):
+    def get_trades_audit_logs(self, trade_id, limit=30, offset=0):
+        """One page of a trade's audit logs (newest first) and their total count"""
         results = []
 
         with SessionFactory() as session:
-            audit_logs = session.query(AuditLogs).filter(AuditLogs.entity_id == trade_id).order_by(AuditLogs.created_at.desc()).all()
+            query = session.query(AuditLogs).filter(AuditLogs.entity_id == trade_id)
+            total = query.count()
+            audit_logs = query.order_by(AuditLogs.created_at.desc()).offset(offset).limit(limit).all()
             for log in audit_logs:
                 results.append({
                     "service_name": log.service_name,
@@ -254,7 +292,7 @@ class BlotterRepository:
                     "payload": log.payload
                 })
 
-        return {"audit_logs": results}
+        return {"audit_logs": results, "total": total}
 
     def get_recent_errors(self, minutes=5, limit=20):
         """ERROR audit logs from the last `minutes` (newest first) and their total count"""

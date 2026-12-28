@@ -9,17 +9,21 @@ import { getBooks } from '../../api/books.js'
 import { getProviders } from '../../api/marketData.js'
 import { getTicketOptions, submitTradeTicket } from '../../api/tradeGeneration.js'
 import { useCurves } from '../../context/MarketDataContext.jsx'
-import { formatAge, formatDateTime, formatNumber, shortId } from '../../utils/format.js'
+import { formatDateTime, formatNumber, shortId } from '../../utils/format.js'
 import { tenorToYears } from '../market-data/curves.js'
+import BondValuationPanel from './BondValuationPanel.jsx'
 import InstrumentFields from './InstrumentFields.jsx'
+import IrsCurvesPanel from './IrsCurvesPanel.jsx'
 import useBondTicketQuotes from './useBondTicketQuotes.js'
+import useIrsTicket from './useIrsTicket.js'
 import useTicketQuotes from './useTicketQuotes.js'
 import useTradeTickets from './useTradeTickets.js'
 import {
   BOND_COUPON_RATE_PCT_RANGE,
   BOND_MATURITY_YEARS_RANGE,
+  BOND_PAYMENTS_PER_YEAR,
+  buildBondSchedule,
   calculateBlackScholesPrice,
-  calculateBondPv,
   calculateFuturesPrice,
   FUTURES_DIVIDEND_YIELD_PCT_RANGE,
   futuresExpiry,
@@ -39,6 +43,7 @@ const EMPTY_FORM = {
   maturity_years: '', coupon_rate: '', face_value: '',
   expiry_tenor: '', dividend_yield: '', futures_price: '',
   option_type: 'CALL', strike: '', contract_size: '100',
+  direction: 'PAY_FIXED', notional: '', fixed_rate: '', payments_per_year: '', discount_curve: '', forward_curve: '',
 }
 
 const QUOTE_TONES = { LIVE: 'UP', STALE: 'WARN', ERROR: 'DOWN', DISABLED: 'DOWN' }
@@ -95,26 +100,33 @@ export default function TradingTicketPage() {
   const isBond = form.asset_class === 'BOND'
   const isFutures = form.asset_class === 'FUTURES'
   const isOption = form.asset_class === 'EUROPEAN_OPTION'
+  const isIrs = form.asset_class === 'IRS'
+  const irs = useIrsTicket(isIrs, form, opts)
+  const irsCurrencies = Object.keys(opts?.irs_discount_curves ?? {})
 
   // Ticket providers as reported by market-data; null while market-data is unknown (backend re-validates anyway)
   const ticketProviders = useMemo(
     () => (opts && providers.data ? providers.data.filter((p) => opts.providers.includes(p.source)) : null),
     [opts, providers.data],
   )
-  const bondQuotes = useBondTicketQuotes(isBond, form.trade_currency, form.maturity_years)
+  const bondQuotes = useBondTicketQuotes(isBond, form.trade_currency, form.maturity_years, form.payments_per_year || 1)
   const assetClasses = useMemo(
     () => (opts?.asset_classes ?? []).filter((assetClass) => {
       if (assetClass === 'BOND') {
         return !bondQuotes.curveSources || bondQuotes.curveSources.some((s) => s.enabled)
+      }
+      if (assetClass === 'IRS') {
+        const irsProviders = Object.values(opts.irs_curve_providers ?? {})
+        return !bondQuotes.curveSources || bondQuotes.curveSources.some((s) => s.enabled && irsProviders.includes(s.source))
       }
       return !ticketProviders || ticketProviders.some((p) => supportsAssetClass(p, assetClass))
     }),
     [opts, ticketProviders, bondQuotes.curveSources],
   )
 
-  const spotQuotes = useTicketQuotes(isBond ? '' : form.asset_class, symbol, opts?.providers ?? NO_SOURCES, ticketProviders)
+  const spotQuotes = useTicketQuotes(isBond || isIrs ? '' : form.asset_class, symbol, opts?.providers ?? NO_SOURCES, ticketProviders)
   const activeQuotes = isBond ? bondQuotes : spotQuotes
-  const selectedQuote = activeQuotes.rows.find((row) => row.source === form.market_data_source) ?? null
+  const selectedQuote = isIrs ? null : activeQuotes.rows.find((row) => row.source === form.market_data_source) ?? null
 
   // For bonds, default the provider to the official yield-curve source supporting the chosen currency (ECB for EUR, FRED for USD)
   useEffect(() => {
@@ -125,20 +137,53 @@ export default function TradingTicketPage() {
     }
   }, [isBond, form.trade_currency, form.market_data_source, opts, bondQuotes.rows, setForm])
 
-  const previewBondPrice = useMemo(() => {
-    if (!isBond || selectedQuote?.yield == null) return null
+  const bondInputs = useMemo(() => {
+    if (!isBond) return null
     const maturity = Number(form.maturity_years)
     const couponPct = Number(form.coupon_rate)
     const faceValue = Number(form.face_value)
+    const freq = Number(form.payments_per_year || 1)
     const [minY, maxY] = BOND_MATURITY_YEARS_RANGE
     const [minC, maxC] = BOND_COUPON_RATE_PCT_RANGE
+    const allowedFreqs = opts?.bond_payments_per_year ?? BOND_PAYMENTS_PER_YEAR
     if (
       form.maturity_years === '' || !Number.isInteger(maturity) || maturity < minY || maturity > maxY
       || form.coupon_rate === '' || !Number.isFinite(couponPct) || couponPct < minC || couponPct > maxC
       || !form.face_value || !Number.isFinite(faceValue) || faceValue <= 0
+      || !allowedFreqs.includes(freq)
     ) return null
-    return calculateBondPv(faceValue, couponPct / 100, selectedQuote.yields)
-  }, [isBond, selectedQuote, form.maturity_years, form.coupon_rate, form.face_value])
+    const couponRate = couponPct / 100
+    const annualCoupon = faceValue * couponRate
+    return {
+      maturity,
+      couponRate,
+      faceValue,
+      paymentsPerYear: freq,
+      annualCoupon,
+      periodCoupon: annualCoupon / freq,
+      totalCashFlow: faceValue + annualCoupon * maturity,
+    }
+  }, [isBond, opts, form.maturity_years, form.coupon_rate, form.face_value, form.payments_per_year])
+
+  const bondSchedule = useMemo(() => {
+    if (!bondInputs || !selectedQuote?.yield_entries) return null
+    return buildBondSchedule(
+      bondInputs.faceValue,
+      bondInputs.couponRate,
+      selectedQuote.yield_entries,
+      bondInputs.paymentsPerYear,
+    )
+  }, [bondInputs, selectedQuote])
+
+  const bondTargetDisplay = useMemo(() => {
+    if (!bondInputs) return ''
+    const perUnit = bondSchedule?.totalCashFlow ?? bondInputs.totalCashFlow
+    const qty = Number(form.quantity)
+    if (form.quantity !== '' && Number.isFinite(qty) && qty > 0 && qty !== 1) {
+      return `${formatNumber(perUnit * qty, 2)} (${formatNumber(perUnit, 2)} / bond)`
+    }
+    return formatNumber(perUnit, 2)
+  }, [bondInputs, bondSchedule, form.quantity])
 
   // Model futures price for an underlying spot (null until expiry and dividend yield are valid) - same formula as pricing
   const modelFuturesPrice = useMemo(() => {
@@ -188,10 +233,15 @@ export default function TradingTicketPage() {
     : null
 
   // The price used by the last submitted ticket replaces the quote until the form changes
-  const usedPrice = lastTicket && lastTicket.symbol === symbol && lastTicket.market_data_source === form.market_data_source
+  const enteredFixedRate = form.fixed_rate !== '' && Number.isFinite(Number(form.fixed_rate)) ? Number(form.fixed_rate) / 100 : null
+  const usedPrice = isIrs
+    ? lastTicket
+      ? { price: lastTicket.trade_price, timestamp: lastTicket.price_timestamp }
+      : enteredFixedRate != null ? { price: enteredFixedRate, timestamp: null } : null
+    : lastTicket && lastTicket.symbol === symbol && lastTicket.market_data_source === form.market_data_source
     ? { price: lastTicket.trade_price, timestamp: lastTicket.price_timestamp }
     : isBond
-      ? selectedQuote?.timestamp ? { price: previewBondPrice, timestamp: selectedQuote.timestamp } : null
+      ? selectedQuote?.timestamp ? { price: bondSchedule?.price ?? null, timestamp: selectedQuote.timestamp } : null
       : isFutures
         ? selectedQuote?.timestamp ? { price: enteredFuturesPrice, timestamp: selectedQuote.timestamp } : null
         : isOption
@@ -205,7 +255,23 @@ export default function TradingTicketPage() {
     setLastTicket(null)
   }
 
+  // IRS: defaults to the currency's term curves (first of each catalog)
+  const irsCurveDefaults = (currency) => ({
+    discount_curve: opts?.irs_discount_curves?.[currency]?.[0] ?? '',
+    forward_curve: opts?.irs_forward_curves?.[currency]?.[0] ?? '',
+  })
+
   const selectAssetClass = (assetClass) => {
+    const keepBook = book?.expected_asset_class === assetClass
+    if (assetClass === 'IRS') {
+      const currency = irsCurrencies.includes(form.trade_currency) ? form.trade_currency : (irsCurrencies[0] ?? '')
+      update({
+        asset_class: assetClass, symbol: '', market_data_source: '', book_id: keepBook ? form.book_id : '', trade_currency: currency,
+        maturity_years: '', payments_per_year: form.asset_class === 'IRS' ? form.payments_per_year : '',
+        ...irsCurveDefaults(currency),
+      })
+      return
+    }
     const nextProvider = assetClass === 'BOND'
       ? (opts?.bond_curves?.[form.trade_currency] ?? '')
       : assetClass === 'FUTURES'
@@ -213,13 +279,20 @@ export default function TradingTicketPage() {
         : assetClass === 'EUROPEAN_OPTION'
           ? (opts?.option_providers?.includes(form.market_data_source) ? form.market_data_source : '')
           : (opts?.providers?.includes(form.market_data_source) ? form.market_data_source : '')
-    const keepBook = book?.expected_asset_class === assetClass
-    update({ asset_class: assetClass, market_data_source: nextProvider, book_id: keepBook ? form.book_id : '' })
+    update({
+      asset_class: assetClass,
+      symbol: '',
+      market_data_source: nextProvider,
+      book_id: keepBook ? form.book_id : '',
+      ...(assetClass === 'BOND' && !form.payments_per_year ? { payments_per_year: '1' } : {}),
+    })
   }
 
   const selectCurrency = (currency) => {
     if (isBond) {
       update({ trade_currency: currency, market_data_source: opts?.bond_curves?.[currency] ?? '' })
+    } else if (isIrs) {
+      update({ trade_currency: currency, ...irsCurveDefaults(currency) })
     } else {
       update({ trade_currency: currency })
     }
@@ -231,6 +304,10 @@ export default function TradingTicketPage() {
   })
 
   const fetchQuotes = () => {
+    if (isIrs) {
+      irs.refresh()
+      return
+    }
     if (isBond) {
       bondQuotes.refreshQuotes()
       return
@@ -252,6 +329,7 @@ export default function TradingTicketPage() {
       providers: ticketProviders,
       curveSources: bondQuotes.curveSources,
       quote: selectedQuote,
+      rateCurves: irs.rateCurves,
     })
     setFieldErrors(errors)
     setSubmitError(null)
@@ -259,14 +337,32 @@ export default function TradingTicketPage() {
 
     setSubmitting(true)
     try {
-      const payload = isBond
+      const payload = isIrs
         ? {
-            ...form,
+            book_id: form.book_id,
+            asset_class: form.asset_class,
+            trade_currency: form.trade_currency,
+            direction: form.direction,
+            notional: Number(form.notional),
+            fixed_rate: Number(form.fixed_rate) / 100,
+            maturity_years: Number(form.maturity_years),
+            payments_per_year: Number(form.payments_per_year),
+            discount_curve: form.discount_curve,
+            forward_curve: form.forward_curve,
+          }
+        : isBond
+        ? {
+            book_id: form.book_id,
+            asset_class: form.asset_class,
             symbol,
+            side: form.side,
             quantity: Number(form.quantity),
+            market_data_source: form.market_data_source,
+            trade_currency: form.trade_currency,
             maturity_years: Number(form.maturity_years),
             coupon_rate: Number(form.coupon_rate) / 100,
             face_value: Number(form.face_value),
+            payments_per_year: Number(form.payments_per_year || 1),
           }
         : {
             book_id: form.book_id,
@@ -279,13 +375,13 @@ export default function TradingTicketPage() {
             ...(isFutures && {
               expiry_tenor: form.expiry_tenor,
               dividend_yield: Number(form.dividend_yield) / 100,
+              futures_price: Number(form.futures_price),
+            }),
             ...(isOption && {
               option_type: form.option_type,
               strike: Number(form.strike),
               contract_size: Number(form.contract_size),
               expiry_tenor: form.expiry_tenor,
-            }),
-              futures_price: Number(form.futures_price),
             }),
           }
       const result = await submitTradeTicket(payload)
@@ -329,10 +425,9 @@ export default function TradingTicketPage() {
           ]
         : []),
       { key: 'currency', label: 'Ccy' },
-      { key: 'timestamp', label: 'Quote Time', format: formatDateTime },
-      { key: 'age_seconds', label: 'Age', format: (v) => formatAge(Math.round(v)) },
+      { key: 'timestamp', label: 'Quote Time', format: formatDateTime, className: 'quote-cell--wrap' },
       { key: 'status', label: 'Status', render: (row) => <StatusBadge status={QUOTE_TONES[row.status]}>{row.status}</StatusBadge> },
-      { key: 'error', label: 'Note' },
+      { key: 'error', label: 'Note', className: 'quote-cell--wrap' },
       {
         key: 'use',
         label: '',
@@ -345,30 +440,6 @@ export default function TradingTicketPage() {
       },
     ]
   }, [form, opts, isFutures, modelFuturesPrice, isOption, optionPremium, modelOptionPrice])
-
-  const bondQuoteColumns = useMemo(() => {
-    const selectedClass = (row) => (row.source === form.market_data_source ? 'quote-cell--selected' : undefined)
-    return [
-      { key: 'source', label: 'Provider', format: providerLabel, className: selectedClass },
-      { key: 'curve_name', label: 'Curve' },
-      { key: 'maturity_years', label: 'Maturity (Years)', numeric: true },
-      { key: 'yield', label: 'Yield', numeric: true, format: formatRate },
-      { key: 'currency', label: 'Ccy' },
-      { key: 'as_of_date', label: 'As Of Date' },
-      { key: 'status', label: 'Status', render: (row) => <StatusBadge status={QUOTE_TONES[row.status]}>{row.status}</StatusBadge> },
-      { key: 'error', label: 'Note' },
-      {
-        key: 'use',
-        label: '',
-        className: 'quote-cell--use',
-        render: (row) => (
-          <button className="btn" disabled={row.yield == null || row.source === form.market_data_source} onClick={() => pickQuote(row)}>
-            Use
-          </button>
-        ),
-      },
-    ]
-  }, [form, opts])
 
   const fieldError = (key) => fieldErrors[key] && <p className="error form__field-error">{fieldErrors[key]}</p>
   const inputClass = (key) => (fieldErrors[key] ? 'input input--invalid' : 'input')
@@ -412,6 +483,8 @@ export default function TradingTicketPage() {
             </label>
             {fieldError('book_id')}
 
+            {!isIrs && (
+              <>
             <label>
               Symbol
               <input
@@ -451,18 +524,23 @@ export default function TradingTicketPage() {
                 {fieldError('quantity')}
               </>
             )}
+              </>
+            )}
 
             <InstrumentFields
               form={form}
               options={opts}
               modelPrice={previewModelPrice}
               optionPreview={optionPreview}
+              irs={irs}
               disabled={disabled}
               inputClass={inputClass}
               fieldError={fieldError}
               update={update}
             />
 
+            {!isIrs && (
+              <>
             <label>
               Provider
               <select
@@ -502,15 +580,21 @@ export default function TradingTicketPage() {
               </select>
             </label>
             {fieldError('market_data_source')}
+              </>
+            )}
 
             <label>
-              Price
+              {isIrs ? 'Fixed Rate' : isBond ? 'Total Cash Flow' : 'Price'}
               <input
                 className="input trading-ticket__readonly"
                 readOnly
                 tabIndex={-1}
-                value={usedPrice?.price != null ? formatNumber(usedPrice.price, 4) : ''}
-                placeholder={isBond ? 'enter maturity, coupon & face value' : isFutures ? 'enter futures price' : 'get quotes'}
+                value={isBond
+                  ? bondTargetDisplay
+                  : usedPrice?.price != null
+                    ? (isIrs ? formatRate(usedPrice.price) : formatNumber(usedPrice.price, 4))
+                    : ''}
+                placeholder={isIrs ? 'enter fixed rate' : isBond ? 'enter maturity, coupon & face value' : isFutures ? 'enter futures price' : 'get quotes'}
               />
             </label>
             <label>
@@ -522,7 +606,7 @@ export default function TradingTicketPage() {
             <label>
               Currency
               <select className={inputClass('trade_currency')} disabled={disabled} value={form.trade_currency} onChange={(e) => selectCurrency(e.target.value)}>
-                {(opts?.currencies ?? []).map((currency) => <option key={currency}>{currency}</option>)}
+                {(isIrs ? irsCurrencies : opts?.currencies ?? []).map((currency) => <option key={currency}>{currency}</option>)}
               </select>
             </label>
             {fieldError('trade_currency')}
@@ -535,8 +619,10 @@ export default function TradingTicketPage() {
             )}
 
             <div className="form__actions">
-              <button type="button" className="btn" disabled={disabled || activeQuotes.loading} onClick={fetchQuotes}>
-                {isBond
+              <button type="button" className="btn" disabled={disabled || activeQuotes.loading || irs.refreshing} onClick={fetchQuotes}>
+                {isIrs
+                  ? (irs.refreshing ? 'Refreshing…' : 'Refresh Curves')
+                  : isBond
                   ? (activeQuotes.loading ? 'Refreshing…' : 'Refresh Curves')
                   : (activeQuotes.loading ? 'Getting quotes…' : 'Get Quotes')}
               </button>
@@ -547,20 +633,40 @@ export default function TradingTicketPage() {
           </form>
         </Panel>
 
-        <Panel title={isBond
-          ? `Quote Comparison${form.trade_currency ? ` – ${form.trade_currency} Bond` : ''}`
-          : `Quote Comparison${spotQuotes.rows.length ? ` – ${symbol}` : ''}`}
-        >
+        {isIrs ? (
+          <Panel title={`Swap Curves${form.trade_currency ? ` – ${form.trade_currency}` : ''}`}>
+            <IrsCurvesPanel
+              rateCurves={irs.rateCurves}
+              curvesError={irs.curvesError}
+              refreshError={irs.refreshError}
+              discountCurve={form.discount_curve}
+              forwardCurve={form.forward_curve}
+              paymentsPerYear={Number(form.payments_per_year) || null}
+            />
+          </Panel>
+        ) : isBond ? (
+          <Panel title={`Bond Valuation${form.trade_currency ? ` – ${form.trade_currency}` : ''}`}>
+            <BondValuationPanel
+              currency={form.trade_currency}
+              quoteRows={bondQuotes.rows}
+              selectedQuote={selectedQuote}
+              bondInputs={bondInputs}
+              schedule={bondSchedule}
+              quantity={form.quantity === '' ? null : Number(form.quantity)}
+              error={bondQuotes.error}
+            />
+          </Panel>
+        ) : (
+        <Panel title={`Quote Comparison${spotQuotes.rows.length ? ` – ${symbol}` : ''}`}>
           {activeQuotes.error && <p className="error">{activeQuotes.error}</p>}
           <DataTable
-            columns={isBond ? bondQuoteColumns : spotQuoteColumns}
+            columns={spotQuoteColumns}
             rows={activeQuotes.rows}
             rowKey="source"
-            emptyMessage={isBond
-              ? `No yield curve provider supports ${form.trade_currency || 'the selected currency'}.`
-              : 'No quotes – choose asset class and symbol, then press Get Quotes.'}
+            emptyMessage="No quotes – choose asset class and symbol, then press Get Quotes."
           />
         </Panel>
+        )}
       </div>
 
       <section className="section">

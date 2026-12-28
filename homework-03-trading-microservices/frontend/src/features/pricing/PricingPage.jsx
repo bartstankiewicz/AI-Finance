@@ -12,14 +12,15 @@ import { getBookMetrics, getTradeValuations } from '../../api/pricing.js'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
 import usePolling from '../../hooks/usePolling.js'
 import useTableView from '../../hooks/useTableView.js'
-import useValuationStaleness from '../../hooks/useValuationStaleness.js'
+import useValuationStatus from '../../hooks/useValuationStatus.js'
 import { formatAge, formatAlpha, formatDateTime, formatNumber, formatTime, parseTimestamp, shortId } from '../../utils/format.js'
+import { curveLabel } from '../market-data/rateCurves.js'
 import useValuationStream from './useValuationStream.js'
 import './PricingPage.scss'
 
 // Half of TICK_INTERVAL - book metrics change once per tick round
 const BOOK_METRICS_POLL_MS = 5000
-// Age / staleness of valuations is re-evaluated between stream events
+// Age is re-evaluated between stream events
 const NOW_REFRESH_MS = 1000
 const PAGE_SIZE = 25
 
@@ -33,6 +34,7 @@ const STREAM_DEFAULT_PINNED = ['symbol']
 const pnlClass = (value) => (value > 0 ? 'is-up' : value < 0 ? 'is-down' : undefined)
 const staleClass = (row) => (row.status === 'STALE' ? 'is-stale' : undefined)
 const formatPercent = (v) => `${(v * 100).toFixed(1)}%`
+const formatRatePct = (v) => `${(v * 100).toFixed(4)}%`
 
 const streamColumns = (onSearch) => [
   { key: 'symbol', label: 'Symbol', sortable: true, filter: 'text' },
@@ -50,6 +52,11 @@ const streamColumns = (onSearch) => [
   { key: 'book', label: 'Book', sortable: true, filter: 'text' },
   { key: 'asset_class', label: 'Asset Class', sortable: true, filter: 'prefix' },
   { key: 'fair_value', label: 'Fair Value', format: formatNumber, className: staleClass, sortable: true, numeric: true },
+  { key: 'pv_fixed_leg', label: 'PV Fixed Leg', format: formatNumber, className: staleClass, sortable: true, numeric: true },
+  { key: 'pv_floating_leg', label: 'PV Floating Leg', format: formatNumber, className: staleClass, sortable: true, numeric: true },
+  { key: 'par_rate', label: 'Par Rate', format: formatRatePct, className: staleClass, sortable: true, numeric: true },
+  { key: 'discount_curve', label: 'Discount Curve', format: (v) => curveLabel(null, v), value: (row) => curveLabel(null, row.discount_curve) ?? '', sortable: true, filter: 'text' },
+  { key: 'forward_curve', label: 'Forward Curve', format: (v) => curveLabel(null, v), value: (row) => curveLabel(null, row.forward_curve) ?? '', sortable: true, filter: 'text' },
   { key: 'unrealized_pnl', label: 'Unrealized PnL', format: formatNumber, className: (row) => staleClass(row) ?? pnlClass(row.unrealized_pnl), sortable: true, numeric: true },
   { key: 'realized_pnl', label: 'Realized PnL', format: formatNumber, className: (row) => pnlClass(row.realized_pnl), sortable: true, numeric: true },
   { key: 'total_pnl', label: 'Total PnL', format: formatNumber, className: (row) => staleClass(row) ?? pnlClass(row.total_pnl), sortable: true, numeric: true },
@@ -61,14 +68,14 @@ const streamColumns = (onSearch) => [
   { key: 'alpha', label: 'Book Alpha', format: formatAlpha, sortable: true, numeric: true },
   { key: 'beta', label: 'Book Beta', format: (v) => formatNumber(v, 3), sortable: true, numeric: true },
   { key: 'status', label: 'Valuation Status', className: staleClass, sortable: true, filter: 'prefix' },
-  { key: 'created_at', label: 'Created At', format: formatTime, sortable: true },
+  { key: 'created_at', label: 'Updated At', format: formatTime, sortable: true },
   { key: 'age', label: 'Age', format: formatAge, className: staleClass, sortable: true, numeric: true },
   { key: 'currency', label: 'Ccy', sortable: true },
 ]
 
-// SETTLED is the final valuation of a closed trade, so only LIVE ones can go stale
+// A trade is revalued only when its market data changes, so status comes from the feed / exchange state (statusOf), not from age
 // pnl_impact = trade's share of its book's PnL magnitude (|PnL| / Σ|PnL| of the book), so shares are 0-100% and sum to 100%
-function toStreamRows(byTrade, bookNames, now, staleAfterMs) {
+function toStreamRows(byTrade, bookNames, now, statusOf) {
   const valuations = Object.values(byTrade).sort((a, b) => b.created_at.localeCompare(a.created_at))
   const bookAbsPnl = {}
   for (const v of valuations) bookAbsPnl[v.book_id] = (bookAbsPnl[v.book_id] ?? 0) + Math.abs(v.total_pnl)
@@ -78,7 +85,7 @@ function toStreamRows(byTrade, bookNames, now, staleAfterMs) {
     return {
       ...v,
       book: bookNames[v.book_id] ?? shortId(v.book_id),
-      status: v.valuation_status === 'LIVE' && ageMs > staleAfterMs(v.market_data_source) ? 'STALE' : v.valuation_status,
+      status: statusOf(v),
       age: Math.max(0, Math.round(ageMs / 1000)),
       changes_per_min: v.changes / minutesSeen,
       pnl_impact: bookAbsPnl[v.book_id] ? Math.abs(v.total_pnl) / bookAbsPnl[v.book_id] : null,
@@ -103,6 +110,9 @@ const SEARCH_COLUMNS = [
   { key: 'trade_id', label: 'Trade ID', format: shortId },
   { key: 'book_id', label: 'Book ID', format: shortId },
   { key: 'fair_value', label: 'Fair Value', format: formatNumber, numeric: true },
+  { key: 'pv_fixed_leg', label: 'PV Fixed Leg', format: formatNumber, numeric: true },
+  { key: 'pv_floating_leg', label: 'PV Floating Leg', format: formatNumber, numeric: true },
+  { key: 'par_rate', label: 'Par Rate', format: formatRatePct, numeric: true },
   { key: 'realized_pnl', label: 'Realized PnL', format: formatNumber, numeric: true },
   { key: 'unrealized_pnl', label: 'Unrealized PnL', format: formatNumber, numeric: true },
   { key: 'currency', label: 'Ccy' },
@@ -114,7 +124,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export default function PricingPage() {
   const { byTrade, status, lastEventAt } = useValuationStream()
-  const staleAfterMs = useValuationStaleness()
+  const statusOf = useValuationStatus()
   const metrics = usePolling(getBookMetrics, BOOK_METRICS_POLL_MS)
   const books = usePolling(getBooks)
   const [tradeId, setTradeId] = useState('')
@@ -151,7 +161,7 @@ export default function PricingPage() {
   const bookNames = Object.fromEntries((books.data ?? []).map((book) => [book.book_id, book.name]))
 
   const columns = useMemo(() => streamColumns(search), [search])
-  const streamRows = toStreamRows(byTrade, bookNames, now, staleAfterMs)
+  const streamRows = toStreamRows(byTrade, bookNames, now, (valuation) => statusOf(valuation, status))
   const layout = useColumnLayout(STREAM_STORAGE_KEY, columns, STREAM_DEFAULT_COLUMNS, STREAM_DEFAULT_PINNED)
   const view = useTableView(STREAM_STORAGE_KEY, layout.columns, streamRows)
   const currentPage = Math.min(page, pageCountOf(view.rows.length, PAGE_SIZE))

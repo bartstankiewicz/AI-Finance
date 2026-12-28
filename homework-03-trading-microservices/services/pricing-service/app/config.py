@@ -26,6 +26,8 @@ MAX_CACHED_TRADES = int(os.environ.get('MAX_CACHED_TRADES', 10000))
 BENCHMARK_SYMBOL = os.environ.get('BENCHMARK_SYMBOL', 'SPY')
 BENCHMARK_SOURCE = os.environ.get('BENCHMARK_SOURCE', 'FINNHUB')
 ALPHA_BETA_WINDOW = int(os.environ.get('ALPHA_BETA_WINDOW', 100))
+# How long after a benchmark tick the book's valuations of that tick round are looked up in the stored history
+HISTORY_ROUND_WINDOW = float(os.environ.get('HISTORY_ROUND_WINDOW', 10.0))
 
 # Equity futures cost of carry; same constant as trade-generation-service (ticket trade_price)
 FUTURES_RISK_FREE_RATE = 0.05

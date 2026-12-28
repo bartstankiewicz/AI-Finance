@@ -55,15 +55,24 @@ Brak znacznika czasu u dostawcy → `timestamp = received_at`.
   w ciągu `PROBE_TTL` (5 min) nie robi drugiego zapytania (ważne przy Alpha Vantage 25/dzień); kolejny poll w normalnej rundzie.
   Ten sam `probe(..., last_timestamp)` obsługuje ręczny refresh symbolu już subskrybowanego – wtedy event `PROBE` przechodzi przez
   `_is_repeated` (jak zwykły poll), a tick nie jest publikowany, gdy czas notowania = `last_timestamp`.
-- Zamknięty rynek (`_is_repeated`): tick z tym samym czasem notowania u dostawcy co poprzednio nie jest publikowany
+- Godziny sesji ([app/scheduling/market_hours.py](app/scheduling/market_hours.py), `session_for(asset_class, symbol)`): `EQUITY`, `FUTURES`,
+  `EUROPEAN_OPTION` (notowania oparte na akcji/ETF) są pollowane **tylko w godzinach sesji USA** (NYSE/Nasdaq 9:30–16:00 ET, pn–pt, DST przez `zoneinfo`,
+  także dla symboli z sufiksem giełdy Alpha Vantage) oraz **jednokrotnie po zamknięciu** (notowanie zamknięcia; po restarcie też raz).
+  Święta NYSE liczy `nyse_holidays(year)` regułami, bez zewnętrznego kalendarza: MLK (3. pn stycznia), Washington's Birthday (3. pn lutego), Wielki Piątek,
+  Memorial Day (ostatni pn maja), Juneteenth (od 2022), 4 lipca, Labor Day (1. pn września), Thanksgiving (4. czw listopada), Boże Narodzenie, Nowy Rok;
+  święto w sobotę → piątek, w niedzielę → poniedziałek (Nowy Rok w sobotę nie jest przesuwany). Skrócone sesje (13:00) nie są modelowane.
+  Symbol poza sesją trafia do `market_closed` w statusie; dodatkowo `closed_asset_classes` wymienia klasy z zamkniętą giełdą (także dla symboli bez subskrypcji – używa tego trade ticket)
+  (liczone przy każdym odczycie `status`, więc flaga zmienia się o godzinie otwarcia/zamknięcia, nie dopiero po rundzie).
+- Zamknięty rynek bez sesji (FX, commodity, NBP/ECB; `_is_repeated`): tick z tym samym czasem **i ceną** notowania co poprzednio nie jest publikowany
   (ani SSE, ani DB – ostatnie notowanie zostaje w `latest`/replay, więc PnL ma ciągłość). Gdy notowanie stoi dłużej niż
   `MARKET_CLOSED_AFTER` (15 min), symbol trafia do `market_closed` w statusie i jest sprawdzany tylko co `MARKET_CLOSED_INTERVAL`
-  (30 min) – noc/weekend nie zużywa limitów. Nowy czas notowania → z powrotem pełne tempo (`market_reopened`).
-  Dla feedów EOD (Alpha Vantage `GLOBAL_QUOTE`) „closed” znaczy po prostu „brak nowego notowania”. `POST /market-data/refresh` odpytuje też zamknięte.
+  (30 min) – noc/weekend nie zużywa limitów. Nowy czas notowania → z powrotem pełne tempo (`market_reopened`). Symbole z sesją tej heurystyki nie używają.
+  `POST /market-data/refresh` odpytuje też zamknięte.
 - Runda = po jednym zapytaniu na symbol, jedno po drugim (odstęp `60 / *_REQUESTS_PER_MINUTE`).
   Okres rundy = `max(liczba_symboli × odstęp, POLL_MIN_INTERVAL)`, gdzie przy limicie dziennym
-  `odstęp >= sekundy_do_północy_UTC / (limit_dzienny × (1 − POLL_BUDGET_RESERVE) − zużyte_dziś)` – budżet starcza do resetu,
-  więc PnL ma ciągłość (Alpha Vantage, 2 symbole → runda co ~2 h).
+  `odstęp >= sekundy_do_końca_okna / (limit_dzienny × (1 − POLL_BUDGET_RESERVE) − zużyte_dziś)`. Końcem okna jest zamknięcie giełdy (najpóźniejsze
+  spośród pollowanych symboli z sesją), a gdy w rundzie jest symbol bez sesji – północ UTC (reset limitu). Budżet starcza więc do końca sesji, nie doby:
+  Alpha Vantage, 2 symbole US → runda co ~35 min (wcześniej ~2 h), Twelve Data 1 symbol → ok. 30 s (wcześniej 2 min).
 - `RATE_LIMIT` → kolejne zapytanie po `POLL_RATE_LIMIT_BACKOFF`; inne błędy providera / normalizacji → warning i dalej.
   Brak klucza API → wątek źródła kończy się z `polling_disabled`.
 - Licznik zapytań jest w pamięci – restart serwisu w ciągu dnia zeruje go (rezerwa `POLL_BUDGET_RESERVE` częściowo to łagodzi).
@@ -123,7 +132,7 @@ Brak znacznika czasu u dostawcy → `timestamp = received_at`.
   w `/market-data/stream` daje pricingowi ceny od razu, bez czekania na kolejny poll (Alpha Vantage: nawet ~2 h).
 - Jeszcze brak (v1 to miał): symulowane `ACME`/`GOVT`/`OIL` (benchmark `S&P500` zastąpiony realnym `FINNHUB:SPY`) oraz krzywe `USD_YIELD`/`USD_DISCOUNT` w formacie v1 –
   wycena obligacji, opcji i FX w pricing nie działa, dopóki v2 tego nie dostarczy (krzywe v2 mają inne nazwy, niżej).
-  IRS (USD, EUR) wyceniany jest już z punktów v2 (`USD_TREASURY`, `EUR_YIELD`), bez krzywych v1.
+  IRS (USD, EUR) wyceniany jest z krzywych discount / forward budowanych przez v2 (sekcja niżej).
 
 ## Krzywe i stopy referencyjne – podejście punktowe (ECB, FRED, NBP)
 
@@ -152,6 +161,12 @@ Brak znacznika czasu u dostawcy → `timestamp = received_at`.
 Event `CURVE_POINT`: `{event_type: "CURVE_POINT", event_id, provider, curve_name, currency, tenor, rate, as_of_date, received_at, raw_payload}`.
 Zapis do istniejącej tabeli `MarketDataCurves` (bez migracji, pełna kompatybilność z v1): `curve_type = "CURVE_POINT"`,
 `tenors = [tenor]`, `rates = [rate]`, `event_time = received_at`, `raw_payload = cały event`.
+
+## Krzywe discount i forward (IRS)
+
+- [app/normalization/curve_builder.py](app/normalization/curve_builder.py) (czyste funkcje): z punktów `CURVE_POINT` źródła buduje krzywą zero wg konwencji (`USD_TREASURY` – par yields CMT → bootstrap, bony < 6M proste; `EUR_YIELD` – stopy zero ECB, ciągłe; `USD_SOFR` / `EUR_ESTR` – overnight, płaska), punkty starsze o > 5 dni od najnowszego są pomijane.
+- Wynik na siatce miesięcznej (do 30Y lub ostatniego tenoru): `<źródło>_DISCOUNT` (`rates` = DF, `zero_rates`) i `<źródło>_FORWARD` (`rates` = 1M forwardy, `discount_factors`); event `CURVE` z `source_curve`, `curve_type` (`DISCOUNT_CURVE` / `FORWARD_CURVE`), `provider`, `currency`, `as_of_date`, `tenors`, `year_fractions`.
+- [app/scheduling/derived_curves.py](app/scheduling/derived_curves.py) (`DerivedCurvePublisher`): przebudowa po rundzie pollingu z nowymi punktami i przy starcie (z punktów z DB); publikacja SSE + replay, zapis do `MarketDataCurves` tylko gdy wartości się zmieniły. `GET /curves[/<provider>]` zwraca je w polu `derived`.
 
 ## Providerzy danych referencyjnych / krzywych (NBP, ECB, FRED)
 

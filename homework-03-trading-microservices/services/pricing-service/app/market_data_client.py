@@ -66,6 +66,7 @@ class MarketDataClient:
             if event_type == "CURVE":
                 with self.lock:
                     self.curves[data["curve_name"]] = data
+                self.tick_received.set()
                 continue
             if event_type == "CURVE_POINT":
                 curve_name = data.get("curve_name")
@@ -73,6 +74,7 @@ class MarketDataClient:
                 if curve_name and tenor:
                     with self.lock:
                         self.curve_points.setdefault(curve_name, {})[tenor] = data
+                    self.tick_received.set()
                 continue
             symbol = data.get("symbol")
             if not symbol:

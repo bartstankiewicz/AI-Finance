@@ -9,6 +9,7 @@ from bottle import Bottle
 
 from shared.trading_shared.audit import AuditEventType, log_audit_error
 from shared.trading_shared.bottle_server import run_server
+from shared.trading_shared.db import wait_for_db
 from shared.trading_shared.logging_config import configure_logging
 
 from api.routes_curves import register_curve_routes
@@ -17,6 +18,7 @@ from api.routes_market_data import register_market_data_routes
 from api.routes_streams import register_stream_routes
 from config import DB_PUSH_INTERVAL, HISTORY_SIZE, HOST, PORT, SERVICE_NAME
 from persistence.repositories import MarketDataRepository
+from scheduling.derived_curves import DerivedCurvePublisher
 from scheduling.polling_scheduler import CurvePollingScheduler, PollingScheduler
 from scheduling.subscriptions import ActiveTradesFeed, Watchlist, subscribe_benchmark
 from streaming.sse_hub import SseHub
@@ -43,15 +45,20 @@ def push_data_to_db(repository, stop):
 if __name__ == '__main__':
     configure_logging(SERVICE_NAME)
     stop = threading.Event()
+    wait_for_db(stop)
 
     repository = MarketDataRepository()
     hub = SseHub(repository.last_event_id())
     scheduler = PollingScheduler(on_tick=lambda tick: repository.add(hub.publish(tick)))
     hub.restore(repository.recent_ticks(list(scheduler.sources), HISTORY_SIZE))
-    curve_scheduler = CurvePollingScheduler(on_curve=lambda curve: repository.add_curve(hub.publish_curve(curve)))
+    derived_curves = DerivedCurvePublisher(hub, persist=repository.add_curve)
+    curve_scheduler = CurvePollingScheduler(on_curve=lambda curve: repository.add_curve(hub.publish_curve(curve)),
+                                            on_round=derived_curves.rebuild)
     restored_curves = repository.latest_curves(list(curve_scheduler.sources))
     hub.restore_curves(restored_curves)
     curve_scheduler.seed(restored_curves)
+    derived_curves.seed(repository.latest_derived_curves(derived_curves.curve_names()))
+    derived_curves.rebuild()
     watchlist = Watchlist(scheduler)
     trades_feed = ActiveTradesFeed(scheduler)
     subscribe_benchmark(scheduler)

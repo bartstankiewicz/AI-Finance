@@ -56,3 +56,11 @@ class ValuationEngine():
     def get_all_valuations(self):
         """Get the latest valuations"""
         return self.trades_valuations.get_all_valuations()
+
+    def get_benchmark_history(self, symbol, source, before, limit):
+        """Stored benchmark ticks as ascending [(received_at, spot)]"""
+        return self.trades_valuations.get_benchmark_history(symbol, source, before, limit)
+
+    def get_valuation_history(self, round_starts, round_window, before):
+        """Stored active valuations right after each of round_starts"""
+        return self.trades_valuations.get_valuation_history(round_starts, round_window, before)

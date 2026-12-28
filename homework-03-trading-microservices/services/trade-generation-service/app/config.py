@@ -25,7 +25,7 @@ QUOTE_LIVE_AFTER = float(os.environ.get('QUOTE_LIVE_AFTER', 900))
 
 TICKET_SOURCE = "MANUAL"  # Trades.source of manual trades (backup generator: GENERATED)
 # Asset classes supported by manual trade tickets (spot providers + official yield-curve providers for bonds)
-TICKET_ASSET_CLASSES = ("EQUITY", "BOND", "FX", "COMMODITY", "FUTURES", "EUROPEAN_OPTION")
+TICKET_ASSET_CLASSES = ("EQUITY", "BOND", "FX", "COMMODITY", "FUTURES", "EUROPEAN_OPTION", "IRS")
 TICKET_SIDES = ("BUY", "SELL")
 TICKET_CURRENCIES = ("PLN", "EUR", "USD")
 TICKET_PROVIDERS = ("ALPHA_VANTAGE", "FINNHUB", "TWELVE_DATA")
@@ -36,6 +36,7 @@ TICKET_BOND_CURVES = {
 TICKET_BOND_PROVIDERS = ("ECB", "FRED")
 BOND_MATURITY_YEARS_RANGE = (1, 50)
 BOND_COUPON_RATE_RANGE = (0.0, 0.50)
+BOND_PAYMENTS_PER_YEAR = (1, 2, 4, 12)
 # Equity futures: underlying spot providers, quarterly expiry tenors in months
 TICKET_FUTURES_PROVIDERS = ("ALPHA_VANTAGE", "FINNHUB", "TWELVE_DATA")
 FUTURES_EXPIRY_MONTHS = {"3M": 3, "6M": 6, "9M": 9, "12M": 12}
@@ -57,3 +58,18 @@ OPTION_RATE_CURVES = {
 }
 TICKET_MAX_SYMBOL_LENGTH = 32  # same limit as the market-data watchlist
 TICKET_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9./:_-]*$")
+# Interest rate swaps: currency -> market-data curves the trader may choose (first = default term curve);
+# same catalog as pricing InterestRateSwapPnLService and trade-action IRS_CURVES - change together
+IRS_DISCOUNT_CURVES = {
+    "USD": ("USD_TREASURY_DISCOUNT", "USD_SOFR_DISCOUNT"),
+    "EUR": ("EUR_YIELD_DISCOUNT", "EUR_ESTR_DISCOUNT"),
+}
+IRS_FORWARD_CURVES = {
+    "USD": ("USD_TREASURY_FORWARD", "USD_SOFR_FORWARD"),
+    "EUR": ("EUR_YIELD_FORWARD", "EUR_ESTR_FORWARD"),
+}
+IRS_CURVE_PROVIDERS = {"USD": "FRED", "EUR": "ECB"}
+IRS_SIDE_BY_DIRECTION = {"PAY_FIXED": "BUY", "RECEIVE_FIXED": "SELL"}
+IRS_MATURITY_YEARS = (1, 2, 3, 5, 7, 10)
+IRS_PAYMENTS_PER_YEAR = (1, 2, 4, 12)
+IRS_FIXED_RATE_RANGE = (-0.05, 0.20)  # same as trade-action

@@ -13,8 +13,9 @@ export const openValuationStream = () => new EventSource(`${BASE}/valuation-stre
 // { benchmark_symbol, book_metrics: [{ book_id, alpha, beta, observations, updated_at }] }
 export const getBookMetrics = () => getJson(`${BASE}/book-metrics`)
 
+// { par_rate, pv_fixed_leg, pv_floating_leg, annuity, npv, curves_as_of, ... } of a new swap; no fixed_rate = at par;
+// 404 = a curve has no data yet
+export const getIrsQuote = (params) => getJson(`${BASE}/irs/quote?${new URLSearchParams(params)}`)
+
 // ~3x the 30 s HEARTBEAT of /valuation-stream: the connection is alive even when no trade is revalued
 export const VALUATION_STREAM_STALE_AFTER_MS = 90_000
-
-// Lower bound of a valuation's max age (~3x v1 TICK_INTERVAL); per source it grows with its polling round, see useValuationStaleness
-export const MIN_VALUATION_STALE_AFTER_MS = 30_000

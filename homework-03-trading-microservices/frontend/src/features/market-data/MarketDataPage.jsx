@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ColumnSettings from '../../components/ColumnSettings.jsx'
 import DataTable from '../../components/DataTable.jsx'
 import StatusBadge from '../../components/StatusBadge.jsx'
@@ -14,15 +14,18 @@ import useTableView from '../../hooks/useTableView.js'
 import { parseTimestamp } from '../../utils/format.js'
 import BondCurvesPanel from './BondCurvesPanel.jsx'
 import { useChartSessions } from './ChartSessions.jsx'
+import RateCurvesPanel from './RateCurvesPanel.jsx'
 import WatchlistPanel from './WatchlistPanel.jsx'
 import './MarketDataPage.scss'
 
 const ALL = 'ALL'
 const BOND = 'BOND'
+const RATES = 'RATES'
 const PROVIDERS_POLL_MS = 30_000 // enabled sources change only with API keys / service restart
 
-// Market Data tabs: derivatives (Futures, European Option) are excluded; Bond shows yield curves
-const VISIBLE_CLASSES = ['EQUITY', 'FX', 'COMMODITY', BOND]
+// Market Data tabs: derivatives (Futures, European Option) are excluded; Bond shows yield curves,
+// Rates the discount / forward curves used by interest rate swaps
+const VISIBLE_CLASSES = ['EQUITY', 'FX', 'COMMODITY', BOND, RATES]
 
 // Local time; date only when not today (EOD quotes of real feeds can be a day old).
 // Midnight UTC = date-only quote (Alpha Vantage 'latest trading day', daily commodities) - no time to show
@@ -126,7 +129,7 @@ function RefreshOutcome({ outcome }) {
 
 // Remounted per asset class (key), so persisted sort/filters/layout are read for that class.
 // One row per watched instrument; quote fields stay empty until its first tick arrives
-function TicksTable({ assetClass, items, latest, received, closed, loading, onRemove }) {
+function TicksTable({ assetClass, items, latest, received, providerStatus, loading, onRemove }) {
   const { active, blocked, openSession, plot } = useChartSessions()
   const ticks = items.map((item) => latest[tickKey(item)]).filter(Boolean)
   const defaults = DEFAULT_COLUMNS[assetClass] ?? FALLBACK_COLUMNS
@@ -140,7 +143,10 @@ function TicksTable({ assetClass, items, latest, received, closed, loading, onRe
     const id = tickKey(item)
     const tick = latest[id]
     const count = received[id] ?? 0
-    const market = !tick ? undefined : closed.has(id) ? 'Stale' : 'Live'
+    const provider = providerStatus?.find((entry) => entry.source === item.source && entry.enabled)
+    const market = !provider ? 'Unknown'
+      : provider.closed_asset_classes?.includes(item.asset_class) || provider.market_closed?.includes(`${item.asset_class}:${item.symbol}`)
+        ? 'Closed' : tick ? 'Live' : undefined
     const cached = rowCache.current.get(id)
     if (cached?.item === item && cached.tick === tick && cached.row.received === count && cached.row.market === market) {
       return cached.row
@@ -194,11 +200,13 @@ function TicksTable({ assetClass, items, latest, received, closed, loading, onRe
             key,
             label: 'Feed',
             sortable: true,
-            // Scheduler: provider quote time unchanged for MARKET_CLOSED_AFTER (closed market or end-of-day feed)
+            // Scheduler: exchange closed (equity-based symbols), or quote unchanged for MARKET_CLOSED_AFTER (other feeds)
             render: (row) =>
               !row.market ? '—'
-                : row.market === 'Stale'
-                  ? <span title="No new quote from the provider - polled rarely until it changes"><StatusBadge status="WARN">STALE</StatusBadge></span>
+                : row.market === 'Unknown'
+                  ? <StatusBadge>UNKNOWN</StatusBadge>
+                : row.market === 'Closed'
+                  ? <span title="Market closed - not polled until it reopens"><StatusBadge status="WARN">CLOSED</StatusBadge></span>
                   : <StatusBadge status="UP">LIVE</StatusBadge>,
           }
         : { key, label: key, sortable: true, ...FIELDS[key] },
@@ -255,6 +263,11 @@ export default function MarketDataPage() {
   const { status, lastEventAt } = useMarketStream()
   const { watchlist, remove } = useWatchlist()
   const providers = usePolling(getProviders, PROVIDERS_POLL_MS)
+  const reloadProviders = useRef(providers.reload)
+  reloadProviders.current = providers.reload
+  useEffect(() => {
+    if (status === 'CONNECTED') reloadProviders.current()
+  }, [status])
   const [savedClass, setSavedClass] = usePersistentState('marketData.assetClass', null)
   const totalReceived = Object.values(received).reduce((sum, n) => sum + n, 0)
 
@@ -266,7 +279,6 @@ export default function MarketDataPage() {
   const sources = providers.data
     ? enabled.filter((p) => p.asset_classes.includes(assetClass)).map((p) => p.source)
     : null
-  const closed = new Set(enabled.flatMap((p) => (p.market_closed ?? []).map((key) => `${p.source}:${key}`)))
 
   return (
     <>
@@ -285,20 +297,22 @@ export default function MarketDataPage() {
             {totalReceived.toLocaleString()} ticks received
           </span>
         </h2>
-        <div className="asset-tabs" role="tablist" aria-label="Asset class">
-          {tabs.map((name) => (
-            <button
-              key={name}
-              role="tab"
-              className={name === assetClass ? 'btn btn--primary' : 'btn'}
-              aria-selected={name === assetClass}
-              onClick={() => setSavedClass(name)}
-            >
-              {classLabel(name)}
-            </button>
-          ))}
-        </div>
-        {assetClass === BOND ? (
+        <label className="asset-class-select">
+          <span>Asset Class</span>
+          <select
+            className="input"
+            aria-label="Asset class"
+            value={assetClass}
+            onChange={(event) => setSavedClass(event.target.value)}
+          >
+            {tabs.map((name) => (
+              <option key={name} value={name}>{classLabel(name)}</option>
+            ))}
+          </select>
+        </label>
+        {assetClass === RATES ? (
+          <RateCurvesPanel />
+        ) : assetClass === BOND ? (
           <BondCurvesPanel loading={status === 'CONNECTING'} />
         ) : (
           <>
@@ -311,7 +325,7 @@ export default function MarketDataPage() {
               items={items}
               latest={latest}
               received={received}
-              closed={closed}
+              providerStatus={providers.error ? null : providers.data}
               loading={status === 'CONNECTING'}
               onRemove={remove}
             />

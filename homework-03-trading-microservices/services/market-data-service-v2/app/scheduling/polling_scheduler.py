@@ -35,6 +35,7 @@ from providers.twelve_data import (
     TwelveDataCommodityProvider, TwelveDataEquityProvider, TwelveDataEuropeanOptionProvider,
     TwelveDataForexProvider, TwelveDataFuturesProvider, TwelveDataProvider,
 )
+from scheduling.market_hours import session_for
 
 WAKE_INTERVAL = 1.0  # max delay to notice stop / a new subscription while waiting for the next round
 PROBE_TTL = 300.0    # a probed quote seeds a subscription made within this time (no second request)
@@ -65,8 +66,9 @@ def _next_daily_run(daily_at, timezone_name, now=None):
 class SourcePollingScheduler:
     """Polls one API source in rounds: one request per symbol, one after another.
 
-    Round period is derived from the API limits so the daily budget lasts until the UTC reset
-    (continuous PnL, even if only every ~2 h). Subscriptions come as full snapshots per kind
+    Round period is derived from the API limits so the daily budget lasts until the end of the polling window:
+    the exchange close for equity-based symbols (market_hours), the UTC reset for the rest. Equity-based symbols are
+    polled only while their exchange is open (plus once after the close). Subscriptions come as full snapshots per kind
     (WATCHLIST, TRADES) through a queue.Queue and are applied only by the polling thread, so they need no lock.
     """
     SOURCE = None
@@ -89,8 +91,9 @@ class SourcePollingScheduler:
         self._events = queue.Queue()
         self._subscribers = {}          # kind -> {(asset_class, symbol): count}, polling thread only
         self._rejected = {}             # (asset_class, symbol) -> PREMIUM / NO_DATA, skipped until unsubscribed
-        self._quotes = {}               # key -> (provider timestamp, perf_counter when it last changed)
-        self._closed_until = {}         # key -> perf_counter of the next check while its market looks closed
+        self._quotes = {}               # key -> ((provider timestamp, last), perf_counter when it last changed)
+        self._closed_until = {}         # key -> perf_counter of the next check while its quote looks frozen (no session)
+        self._polled_at = {}            # key -> UTC time of the last request (one poll after each session close)
         self._probed = {}               # key -> (provider timestamp, perf_counter) of a probe() not yet subscribed
         self._day = None
         self._requests_today = 0
@@ -145,7 +148,19 @@ class SourcePollingScheduler:
     @property
     def status(self):
         with self._status_lock:
-            return {**self._status, "enabled": self.enabled}
+            status = {**self._status, "enabled": self.enabled}
+        now = _utcnow()
+        closed = set(status["market_closed"])
+        for name in status.pop("session_symbols"):
+            session = session_for(*name.split(":", 1))
+            if session is not None and not session.is_open(now):
+                closed.add(name)
+        status["market_closed"] = sorted(closed)
+        # Asset classes whose exchange is closed now, also for symbols nobody subscribes to (trade ticket quotes)
+        status["closed_asset_classes"] = [
+            asset_class for asset_class in status["asset_classes"]
+            if (session := session_for(asset_class, "")) is not None and not session.is_open(now)]
+        return status
 
     def run(self, stop):
         if not self.enabled:
@@ -155,12 +170,13 @@ class SourcePollingScheduler:
         while not stop.is_set():
             round_started = time.perf_counter()
             self._apply_pending()
-            keys = [key for key in self._polled_keys() if self._closed_until.get(key, 0.0) <= round_started]
+            now = _utcnow()
+            keys = [key for key in self._polled_keys() if self._is_due(key, round_started, now)]
             for key in keys:
                 if stop.is_set():
                     break
                 self._poll(key, stop)
-            self._round_interval = self._next_interval(len(keys))
+            self._round_interval = self._next_interval(keys)
             deadline = round_started + self._round_interval
             self._next_round_at = _utcnow() + timedelta(seconds=max(deadline - time.perf_counter(), 0))
             self._publish_status()
@@ -179,9 +195,10 @@ class SourcePollingScheduler:
             self._roll_day()
             self._requests_today += 1
             if key in self._subscribed_keys():
+                self._polled_at[key] = _utcnow()
                 self._is_repeated(key, tick)  # manual refresh: same bookkeeping as a regular poll
             else:
-                self._probed[key] = (tick.timestamp, time.perf_counter())
+                self._probed[key] = ((tick.timestamp, tick.last), time.perf_counter())
             return []
         before = set(self._polled_keys())
         self._subscribers[kind] = counts
@@ -189,11 +206,13 @@ class SourcePollingScheduler:
         self._rejected = {key: status for key, status in self._rejected.items() if key in subscribed}
         self._quotes = {key: quote for key, quote in self._quotes.items() if key in subscribed}
         self._closed_until = {key: until for key, until in self._closed_until.items() if key in subscribed}
+        self._polled_at = {key: polled for key, polled in self._polled_at.items() if key in subscribed}
         now = time.perf_counter()
         self._probed = {key: probe for key, probe in self._probed.items() if now - probe[1] < PROBE_TTL}
         for key in subscribed - before:
             if key in self._probed:
                 self._quotes[key] = self._probed.pop(key)
+                self._polled_at[key] = _utcnow()
         return [key for key in self._polled_keys() if key not in before and key not in self._quotes]
 
     def _apply_pending(self):
@@ -215,14 +234,35 @@ class SourcePollingScheduler:
             self._day = today
             self._requests_today = 0
 
-    def _next_interval(self, request_count):
-        """Seconds between round starts: daily budget spread evenly until the UTC reset"""
+    def _is_due(self, key, perf_now, now):
+        """Session symbols: while the exchange is open and once after each close (closing quote).
+        Others: unless their quote looks frozen (_closed_until)"""
+        session = session_for(*key)
+        if session is None:
+            return self._closed_until.get(key, 0.0) <= perf_now
+        if session.is_open(now):
+            return True
+        return self._polled_at.get(key, datetime.min.replace(tzinfo=timezone.utc)) < session.last_close(now)
+
+    def _next_interval(self, keys):
+        """Seconds between round starts: daily budget spread evenly until the end of the polling window"""
         spacing = 60.0 / self.REQUESTS_PER_MINUTE if self.REQUESTS_PER_MINUTE else 0.0
         if self.REQUESTS_PER_DAY:
             self._roll_day()
             budget = self.REQUESTS_PER_DAY * (1 - self._budget_reserve) - self._requests_today
-            spacing = max(spacing, _seconds_to_utc_midnight() / max(budget, 1))
-        return max(max(request_count, 1) * spacing, self._min_interval)
+            spacing = max(spacing, self._seconds_left(keys) / max(budget, 1))
+        return max(max(len(keys), 1) * spacing, self._min_interval)
+
+    @staticmethod
+    def _seconds_left(keys):
+        """Until the latest exchange close among the keys, or the UTC reset when any of them is not session-bound"""
+        now = _utcnow()
+        midnight = _seconds_to_utc_midnight()
+        left = []
+        for key in keys:
+            session = session_for(*key)
+            left.append(midnight if session is None else session.seconds_to_close(now))
+        return min(max(left, default=midnight), midnight)
 
     def _wait(self, deadline, stop):
         """Interruptible pause; a symbol subscribed for the first time is polled right away"""
@@ -245,6 +285,7 @@ class SourcePollingScheduler:
             return
         self._roll_day()
         self._requests_today += 1
+        self._polled_at[key] = _utcnow()
         if self.REQUESTS_PER_MINUTE:
             self._next_request_at = time.perf_counter() + 60.0 / self.REQUESTS_PER_MINUTE
         provider = self._providers[asset_class]
@@ -269,16 +310,18 @@ class SourcePollingScheduler:
             self.log.exception("tick_handler_failed", asset_class=asset_class, symbol=symbol)
 
     def _is_repeated(self, key, tick):
-        """Same provider timestamp as last time = no new trade: not published. Unchanged for MARKET_CLOSED_AFTER
-        means the market is closed (or the feed is EOD only): the symbol is then checked every MARKET_CLOSED_INTERVAL"""
+        """Same provider timestamp and price as last time = no new trade: not published. For symbols without a session,
+        unchanged for MARKET_CLOSED_AFTER means the market is closed (or the feed is EOD only): the symbol is then
+        checked every MARKET_CLOSED_INTERVAL. Session symbols never use this - their hours decide (_is_due)"""
         now = time.perf_counter()
+        signature = (tick.timestamp, tick.last)
         previous = self._quotes.get(key)
-        if previous is None or previous[0] != tick.timestamp:
-            self._quotes[key] = (tick.timestamp, now)
+        if previous is None or previous[0] != signature:
+            self._quotes[key] = (signature, now)
             if self._closed_until.pop(key, None) is not None:
                 self.log.info("market_reopened", asset_class=key[0], symbol=key[1])
             return False
-        if now - previous[1] >= self._market_closed_after:
+        if session_for(*key) is None and now - previous[1] >= self._market_closed_after:
             if key not in self._closed_until:
                 self.log.info("market_closed", asset_class=key[0], symbol=key[1], quote_time=tick.timestamp.isoformat())
             self._closed_until[key] = now + self._market_closed_interval
@@ -296,6 +339,8 @@ class SourcePollingScheduler:
             "rejected": {f"{asset_class}:{symbol}": reason
                          for (asset_class, symbol), reason in sorted(self._rejected.items())},
             "market_closed": [f"{asset_class}:{symbol}" for asset_class, symbol in sorted(self._closed_until)],
+            "session_symbols": [f"{asset_class}:{symbol}" for asset_class, symbol in self._polled_keys()
+                                if session_for(asset_class, symbol)],
             "requests_today": self._requests_today,
             "requests_per_day": self.REQUESTS_PER_DAY or None,
             "requests_per_minute": self.REQUESTS_PER_MINUTE or None,
@@ -307,7 +352,7 @@ class SourcePollingScheduler:
 
 
 class AlphaVantageScheduler(SourcePollingScheduler):
-    """25 req/day: two symbols -> one round every ~2 h"""
+    """25 req/day: spread over the exchange session (US: 6.5 h), two symbols -> one round every ~35 min"""
     SOURCE = AlphaVantageProvider.SOURCE
     PROVIDERS = {cls.ASSET_CLASS: cls for cls in (
         AlphaVantageEquityProvider, AlphaVantageForexProvider, AlphaVantageCommodityProvider,
@@ -409,8 +454,9 @@ class CurveSourceScheduler:
     DAILY_AT = CURVE_POLL_TIME
     TIMEZONE = CURVE_POLL_TIMEZONE
 
-    def __init__(self, on_curve, daily_at=None, timezone_name=None):
+    def __init__(self, on_curve, daily_at=None, timezone_name=None, on_round=None):
         self._on_curve = on_curve
+        self._on_round = on_round   # called once after a round with the names of the curves that got new points
         self._daily_at = self.DAILY_AT if daily_at is None else daily_at
         self._timezone_name = self.TIMEZONE if timezone_name is None else timezone_name
         self._requests = [(cls(), symbols) for cls, symbols in self.REQUESTS]
@@ -456,11 +502,18 @@ class CurveSourceScheduler:
         self.log.info("curve_polling_started", daily_at=f"{self._daily_at} {self._timezone_name}")
         while not stop.is_set():
             self._wake.clear()
+            updated = set()
             for provider, symbols in self._requests:
                 for symbol in symbols:
                     if stop.is_set():
                         break
-                    self._poll_point(provider, symbol)
+                    updated.add(self._poll_point(provider, symbol))
+            updated.discard(None)
+            if updated and self._on_round and not stop.is_set():
+                try:
+                    self._on_round(updated)
+                except Exception:
+                    self.log.exception("curve_round_handler_failed", curves=sorted(updated))
             now = _utcnow()
             self._next_round_at = _next_daily_run(self._daily_at, self._timezone_name, now)
             self._wait(stop, max((self._next_round_at - now).total_seconds(), 0.0))
@@ -489,6 +542,7 @@ class CurveSourceScheduler:
             return
         self.log.info("curve_point_published", curve_name=point.curve_name, tenor=point.tenor,
                       rate=point.rate, as_of_date=point.as_of_date)
+        return point.curve_name
 
     def _wait(self, stop, seconds):
         deadline = time.perf_counter() + seconds
@@ -528,8 +582,8 @@ class CurvePollingScheduler:
     """One curve scheduler (thread) per official source"""
     SCHEDULERS = (ECBCurveScheduler, FREDCurveScheduler, NBPCurveScheduler)
 
-    def __init__(self, on_curve, schedulers=SCHEDULERS):
-        self.sources = {cls.SOURCE: cls(on_curve) for cls in schedulers}
+    def __init__(self, on_curve, schedulers=SCHEDULERS, on_round=None):
+        self.sources = {cls.SOURCE: cls(on_curve, on_round=on_round) for cls in schedulers}
 
     def seed(self, curves):
         for scheduler in self.sources.values():

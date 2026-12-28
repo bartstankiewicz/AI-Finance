@@ -1,20 +1,11 @@
 @use '../../styles/variables' as *;
 
-// Segmented asset class switch above the ticks table
-.asset-tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
+// Compact asset class selector above the ticks table
+.asset-class-select {
+  display: flex;
+  align-items: center;
   align-self: flex-start;
-  gap: 4px;
-  padding: 4px;
-  border: 1px solid $color-border;
-  border-radius: $radius;
-  background: $color-surface;
-
-  .btn:not(.btn--primary) {
-    border-color: transparent;
-    background: none;
-  }
+  gap: $gap;
 }
 
 .ticks-toolbar {
@@ -64,4 +55,10 @@
 .bond-tenor-select {
   min-width: 4.5rem;
   padding: 4px 8px;
+}
+
+.rate-curves {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: $gap;
 }

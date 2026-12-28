@@ -10,7 +10,6 @@ import usePolling from '../../hooks/usePolling.js'
 import { useMarketData, useMarketStream } from '../../context/MarketDataContext.jsx'
 import { getBooksSummary, getRecentErrors } from '../../api/blotter.js'
 import { getLatestValuation } from '../../api/pricing.js'
-import useValuationStaleness from '../../hooks/useValuationStaleness.js'
 import { formatAge, formatNumber, formatTime, secondsSince } from '../../utils/format.js'
 import './OverviewPage.scss'
 
@@ -69,7 +68,7 @@ function assessHealth({ monitored, monitoringStatus, marketStatus, errorCount, v
   if (monitoringStatus !== 'CONNECTED') issues.push('Monitoring feed is unavailable – service status unknown')
   if (down.length > 0) issues.push(`Down: ${down.map((service) => service.label).join(', ')}`)
   if (marketStatus === 'STALE' || marketStatus === 'RECONNECTING') issues.push('No market data ticks – stream is stale')
-  if (valuationStale) issues.push('Valuations are stale while trades are active')
+  if (valuationStale) issues.push('No valuations although trades are active')
   if (errorCount > 0) issues.push(`${errorCount} error(s) in the last ${ERROR_WINDOW_MINUTES} min`)
 
   if (down.length > 0) return { status: 'DOWN', title: `${down.length} of ${monitored.length} services down`, issues }
@@ -84,17 +83,15 @@ export default function OverviewPage() {
   const books = usePolling(getBooksSummary, POLL_INTERVAL_MS)
   const errors = usePolling(fetchRecentErrors, POLL_INTERVAL_MS)
   const valuation = usePolling(getLatestValuation, POLL_INTERVAL_MS)
-  const staleAfterMs = useValuationStaleness()
 
   const activeTrades = sum(books.data, 'active_trades')
   const unrealized = sum(books.data, 'unrealized_pnl')
   const realized = sum(books.data, 'realized_pnl')
   const total = sum(books.data, 'total_pnl')
   const valuationTime = valuation.data?.valuation_time
-  // Pricing only revalues active trades, so an old valuation is fine when there are none
-  const valuationStale =
-    activeTrades > 0 &&
-    (!valuationTime || secondsSince(valuationTime) * 1000 > staleAfterMs(valuation.data?.market_data_source))
+  // Pricing revalues a trade only when its market data changes (not at all while the exchange is closed),
+  // so an old valuation is fine - missing ones are the problem
+  const valuationStale = activeTrades > 0 && !valuationTime
   const sortedBooks = books.data ? [...books.data].sort((a, b) => b.total_pnl - a.total_pnl) : []
 
   const health = assessHealth({
