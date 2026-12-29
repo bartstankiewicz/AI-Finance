@@ -12,7 +12,8 @@ import structlog
 
 
 class AuditEventType(str, Enum):
-    """AuditLogs holds operational errors and recoveries; business events remain plain log lines"""
+    """AuditLogs holds operational errors, recoveries and trade creations; other business events remain plain log lines"""
+    TRADE_CREATED = "TRADE_CREATED"
     TRADE_REJECTED = "TRADE_REJECTED"
     DB_PUSH_ERROR = "DB_PUSH_ERROR"
     STREAM_ERROR = "STREAM_ERROR"
@@ -37,6 +38,17 @@ def log_audit_error(log, event_type, message, *, entity_type=None, entity_id=Non
     )
 
 
+def log_audit_info(log, event_type, message, *, entity_type=None, entity_id=None, **fields):
+    """Audited INFO event (event_type must be in INFO_AUDIT_EVENT_TYPES), e.g. TRADE_CREATED"""
+    log.info(
+        message,
+        audit_event_type=getattr(event_type, "value", event_type),
+        entity_type=entity_type,
+        entity_id=str(entity_id) if entity_id is not None else None,
+        **fields,
+    )
+
+
 def log_audit_recovery(log, service_name, downtime_seconds):
     log.info(
         "Service recovered",
@@ -50,8 +62,8 @@ def log_audit_recovery(log, service_name, downtime_seconds):
 # Cheap byte-level pre-filter; json.loads only runs for the (rare) matching lines
 ERROR_LINE_PATTERN = re.compile(rb'"level":\s*"(?:error|critical)"')
 SHIPPED_LEVELS = frozenset({"error", "critical"})
-INFO_AUDIT_EVENT_TYPES = frozenset({AuditEventType.SERVICE_RECOVERED.value})
-INFO_AUDIT_EVENT_PATTERN = re.compile(rb'"audit_event_type":\s*"SERVICE_RECOVERED"')
+INFO_AUDIT_EVENT_TYPES = frozenset({AuditEventType.SERVICE_RECOVERED.value, AuditEventType.TRADE_CREATED.value})
+INFO_AUDIT_EVENT_PATTERN = re.compile(rb'"audit_event_type":\s*"(?:SERVICE_RECOVERED|TRADE_CREATED)"')
 _FINGERPRINT_MAX_BYTES = 4096
 _LOG_LINE_NAMESPACE = uuid.UUID("5b0c7a5e-6f1d-4c5e-9a43-3f1f4f2b8d11")
 

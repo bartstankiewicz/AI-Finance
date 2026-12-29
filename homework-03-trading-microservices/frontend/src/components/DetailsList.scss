@@ -3,7 +3,6 @@
 .details-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
   margin: 0;
   font-size: 0.9rem;
 
@@ -12,6 +11,11 @@
     grid-template-columns: 140px 1fr;
     align-items: baseline;
     gap: $gap;
+    padding: 5px 0;
+
+    & + & {
+      border-top: 1px solid $color-border;
+    }
   }
 
   dt {

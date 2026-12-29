@@ -23,7 +23,9 @@ from action_client import TradeGeneratorActionClient
 from action_publisher import ActionPublisher
 from book_client import TradeGeneratorBookClient
 from market_data_client import MarketDataClient
+from market_data_requester import MarketDataRequester
 from blotter_client import TradeGeneratorBlotterClient
+from ticket import TradeTicketService, TradeTicketValidation
 
 log = structlog.get_logger()
 
@@ -53,9 +55,11 @@ if __name__ == '__main__':
     action_client = TradeGeneratorActionClient(publisher)
     book_client = TradeGeneratorBookClient()
     blotter_client = TradeGeneratorBlotterClient()
-    app = TradeGeneratorApi(action_client, publisher)
     market_data_client = MarketDataClient()
     market_data_client.start()
+    ticket_service = TradeTicketService(TradeTicketValidation(book_client), market_data_client, action_client)
+    market_data_requester = MarketDataRequester(market_data_client)
+    app = TradeGeneratorApi(action_client, publisher, ticket_service, market_data_requester)
     trade_generators = [
         generator_cls(market_data_client, book_client)
         for generator_cls in (

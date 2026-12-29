@@ -9,6 +9,10 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 urllib.request.install_opener(opener)
 
 
+class TradeActionUnavailable(Exception):
+    """trade-action-service rejected or did not accept the queued action"""
+
+
 def _to_number(name, value):
     # bool is a subclass of int - reject it explicitly
     if isinstance(value, bool):
@@ -62,8 +66,16 @@ class TradeGeneratorActionClient:
 
     def push_trade(self, trade_data):
         """Push a trade to the trade-action-service, unless generation is stopped"""
-        if not self.push():
-            return
+        if self.push():
+            self._send(trade_data)
+
+    def submit_action(self, trade_data):
+        """Send one action to trade-action-service unconditionally; raises TradeActionUnavailable on failure"""
+        error = self._send(trade_data)
+        if error:
+            raise TradeActionUnavailable(f"trade-action-service failed to accept trade: {error}")
+
+    def _send(self, trade_data):
         error = None
         try:
             request = urllib.request.Request(
@@ -87,6 +99,7 @@ class TradeGeneratorActionClient:
             "error": error,
             "pushed_at": datetime.now(timezone.utc).isoformat(),
         })
+        return error
 
 
     def push_trade_batch(self):

@@ -1,0 +1,49 @@
+@use '../../styles/variables' as *;
+
+.yield-curve-chart {
+  &__controls {
+    min-height: 30px;
+  }
+
+  &__readout {
+    margin-left: auto;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__plot {
+    grid-area: 1 / 2;
+    cursor: default;
+
+    &:active {
+      cursor: default;
+    }
+  }
+
+  &__points {
+    grid-area: 1 / 2;
+    position: relative;
+    pointer-events: none;
+  }
+
+  &__dot {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    padding: 0;
+    border: 2px solid $color-surface;
+    border-radius: 50%;
+    background: $color-accent;
+    transform: translate(-50%, -50%);
+    cursor: pointer;
+    pointer-events: auto;
+
+    &.is-active,
+    &:hover,
+    &:focus-visible {
+      width: 13px;
+      height: 13px;
+      outline: none;
+    }
+  }
+}

@@ -35,7 +35,8 @@ class TradeGenerator:
         return self.asset_class, self.symbol
 
     def generate(self) -> dict | None:
-        price = self._trade_price()
+        tick = self.market_data_client.get_price(self.market_data_key)
+        price = tick.get(self.price_field) if tick else None
         if price is None:
             return None
 
@@ -43,13 +44,9 @@ class TradeGenerator:
         if not book:
             return None
 
-        trade = self._build_trade(price, book["book_id"])
+        trade = {**self._build_trade(price, book["book_id"]), "market_data_source": tick.get("source")}
         self.log.info("generated_trade", data=trade)
         return trade
-
-    def _trade_price(self) -> float | None:
-        tick = self.market_data_client.get_price(self.market_data_key)
-        return tick.get(self.price_field) if tick else None
 
     def _build_trade(self, price: float, book_id) -> dict:
         return {
@@ -77,6 +74,17 @@ class FixedIncomeTradeGenerator(TradeGenerator):
     asset_class = "BOND"
     symbol = "GOVT"
     price_field = "face_value"
+    maturity_years = 5
+    coupon_rate = 0.05
+
+    def _instrument_fields(self, price: float) -> dict:
+        return {
+            "symbol": self.symbol,
+            "instrument_id": self.symbol,
+            "maturity_years": self.maturity_years,
+            "coupon_rate": self.coupon_rate,
+            "face_value": price,
+        }
 
 
 class ForexTradeGenerator(TradeGenerator):
@@ -140,6 +148,7 @@ class EUOptionTradeGenerator(TradeGenerator):
             "trade_currency": self.currency,
             "book_id": book["book_id"],
             "trade_date": _utc_now(),
+            "market_data_source": underlying.get("source"),
         }
         self.log.info("generated_trade", data=trade, spot=spot)
         return trade

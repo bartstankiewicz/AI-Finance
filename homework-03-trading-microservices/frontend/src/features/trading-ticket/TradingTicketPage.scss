@@ -1,0 +1,142 @@
+@use '../../styles/variables' as *;
+
+$ticket-width: clamp(320px, 27vw, 380px);
+$ticket-label-width: 130px;
+// Keeps both panels side by side on 1080p up to 150% scaling (1280px viewport)
+$side-panel-basis: 580px;
+// Below this panel width the widest quotes table only fits in the dense variant
+$side-panel-dense: 720px;
+
+.panels.trading-ticket {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+
+  > .panel:first-child {
+    flex: 0 1 $ticket-width;
+  }
+
+  > .panel:last-child {
+    flex: 1 1 $side-panel-basis;
+    min-width: 0;
+    container-type: inline-size;
+  }
+}
+
+.trading-ticket {
+  .form label {
+    grid-template-columns: $ticket-label-width minmax(0, 1fr);
+  }
+
+  .form__field-error {
+    padding-left: calc(#{$ticket-label-width} + #{$gap});
+  }
+
+  .data-table {
+    th,
+    td {
+      padding-inline: 7px;
+    }
+
+    th,
+    .quote-cell--wrap {
+      white-space: normal;
+    }
+
+    @container (max-width: #{$side-panel-dense}) {
+      table {
+        font-size: 0.8rem;
+      }
+
+      th {
+        font-size: 0.68rem;
+        letter-spacing: 0;
+      }
+
+      th,
+      td {
+        padding-inline: 4px;
+      }
+
+      .btn {
+        padding-inline: 8px;
+      }
+    }
+  }
+
+  &__readonly {
+    background: $color-surface-2;
+    color: $color-muted;
+    cursor: default;
+  }
+
+  &__inline {
+    display: flex;
+    gap: 8px;
+    min-width: 0;
+
+    > .input {
+      flex: 1;
+      min-width: 0;
+    }
+  }
+
+  .quote-cell--selected {
+    background: color-mix(in srgb, #{$color-accent} 18%, transparent);
+    font-weight: 600;
+  }
+
+  .quote-cell--use {
+    width: 1%;
+    white-space: nowrap;
+  }
+}
+
+.bond-valuation {
+  display: flex;
+  flex-direction: column;
+  gap: $gap;
+
+  .kpis {
+    grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  }
+
+  // Long schedules scroll inside the table, so the KPI cards stay on screen
+  > .data-table:last-child .data-table__scroll {
+    max-height: max(200px, calc(100vh - 290px));
+  }
+
+  &__yield {
+    display: inline-flex;
+    align-items: baseline;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  &__method {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 0.72rem;
+    font-weight: 500;
+
+    &--curve {
+      background: color-mix(in srgb, #{$color-accent} 14%, transparent);
+      color: $color-accent;
+    }
+
+    &--interpolated {
+      background: color-mix(in srgb, #{$color-info} 14%, transparent);
+      color: $color-info;
+    }
+
+    &--extrapolated {
+      background: color-mix(in srgb, #{$color-warn} 16%, transparent);
+      color: $color-warn;
+    }
+  }
+
+  &__maturity-cell {
+    background: color-mix(in srgb, #{$color-info} 14%, transparent);
+    font-weight: 600;
+  }
+}

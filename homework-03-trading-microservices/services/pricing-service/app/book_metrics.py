@@ -1,9 +1,13 @@
 """Rolling alpha / beta of each book against the benchmark index (book level, not per trade)"""
+from bisect import bisect_right
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from itertools import groupby
 import threading
 
 import structlog
+
+from config import HISTORY_ROUND_WINDOW
 
 # Relative tolerance below which the benchmark variance is treated as zero (float rounding of running sums)
 ZERO_VARIANCE_TOLERANCE = 1e-12
@@ -11,6 +15,45 @@ ZERO_VARIANCE_TOLERANCE = 1e-12
 
 def calculate_return(initial_value, current_value):
     return current_value / initial_value - 1
+
+
+def book_returns(previous_trades, current_trades):
+    """Per book return over one interval; trades are {trade_id: (book_id, unrealized_pnl, |fair_value|)}.
+    Single pass: per book start value and PnL change of trades present in both snapshots"""
+    start_value, pnl_change = defaultdict(float), defaultdict(float)
+    for trade_id, (book_id, unrealized_pnl, _) in current_trades.items():
+        previous = previous_trades.get(trade_id)
+        if previous is None:
+            continue
+        _, previous_pnl, previous_value = previous
+        start_value[book_id] += previous_value
+        pnl_change[book_id] += unrealized_pnl - previous_pnl
+    return {
+        book_id: calculate_return(value, value + pnl_change[book_id])
+        for book_id, value in start_value.items()
+        if value > 0
+    }
+
+
+def historical_observations(ticks, valuations):
+    """Replays stored history as the live cycle would have seen it, keeping only two snapshots in memory.
+    ticks: ascending [(received_at, spot)]; valuations: iterable ascending by time of (valuation_time, trade_id, book_id, unrealized_pnl, fair_value).
+    A trade's state at a tick = its first valuation after that tick (and before the next one).
+    Yields (book_id, book_return, benchmark_return, observed_at ISO), oldest first"""
+    tick_times = [received_at for received_at, _ in ticks]
+    previous_index, previous = None, {}
+    for index, rows in groupby(valuations, key=lambda row: bisect_right(tick_times, row[0]) - 1):
+        if index < 0:
+            continue
+        current = {}
+        for _, trade_id, book_id, unrealized_pnl, fair_value in rows:
+            current.setdefault(trade_id, (book_id, unrealized_pnl, abs(fair_value)))
+        if previous_index == index - 1:
+            benchmark_return = calculate_return(ticks[index - 1][1], ticks[index][1])
+            observed_at = tick_times[index].isoformat()
+            for book_id, book_return in book_returns(previous, current).items():
+                yield book_id, book_return, benchmark_return, observed_at
+        previous_index, previous = index, current
 
 
 class RollingAlphaBeta:
@@ -57,38 +100,67 @@ class BookMetrics:
     so trades opened or closed in between are not counted as performance.
     """
 
-    def __init__(self, valuation_engine, benchmark_symbol, window):
+    def __init__(self, valuation_engine, benchmark_symbol, window, benchmark_source):
         self.log = structlog.get_logger()
         self.valuation_engine = valuation_engine
         self.benchmark_symbol = benchmark_symbol
+        self.benchmark_source = benchmark_source
         self.window = window
         self._lock = threading.Lock()
         self._books = {}
+        self._trades = {}  # latest (book_id, unrealized_pnl, |fair_value|) per active trade, merged over cycles
         self._previous_trades = {}
         self._previous_benchmark = None
 
-    def update(self, valuations):
-        """Called once per valuation cycle with all active-trade valuations of that cycle"""
-        benchmark = self.valuation_engine.get_current_tick(self.benchmark_symbol)
+    def update(self, valuations, active_trade_ids):
+        """Called once per valuation cycle: valuations = those produced in the cycle (only trades with new market data),
+        active_trade_ids = every active trade with market data (other trades are dropped from the state)"""
+        for valuation in valuations:
+            self._trades[valuation["trade_id"]] = (valuation["book_id"], valuation["unrealized_pnl"], abs(valuation["fair_value"]))
+        for trade_id in self._trades.keys() - active_trade_ids:
+            del self._trades[trade_id]
+        benchmark = self.valuation_engine.get_current_tick(self.benchmark_symbol, self.benchmark_source)
         if not benchmark or not benchmark.get("spot"):
-            self.log.warning("missing_benchmark", symbol=self.benchmark_symbol)
+            self.log.warning("missing_benchmark", symbol=self.benchmark_symbol, source=self.benchmark_source)
             return
         previous_benchmark = self._previous_benchmark
         if previous_benchmark and benchmark["event_id"] == previous_benchmark["event_id"]:
             return
-        current = {valuation["trade_id"]: (valuation["book_id"], valuation["unrealized_pnl"], abs(valuation["fair_value"])) for valuation in valuations}
+        current = dict(self._trades)
         if previous_benchmark:
             benchmark_return = calculate_return(previous_benchmark["spot"], benchmark["spot"])
-            book_returns = self._book_returns(current)
+            book_returns_by_book = book_returns(self._previous_trades, current)
             now = datetime.now(timezone.utc).isoformat()
             with self._lock:
-                for book_id, book_return in book_returns.items():
+                for book_id, book_return in book_returns_by_book.items():
                     book = self._books.get(book_id)
                     if book is None:
                         book = self._books[book_id] = RollingAlphaBeta(self.window)
                     book.add(book_return, benchmark_return, now)
         self._previous_trades = current
         self._previous_benchmark = benchmark
+
+    def backfill(self, before):
+        """Fills the windows from stored benchmark ticks and valuations older than `before` (service start),
+        so alpha / beta don't wait for a full window of live observations. Live observations are appended after it."""
+        ticks = self.valuation_engine.get_benchmark_history(self.benchmark_symbol, self.benchmark_source, before, self.window + 1)
+        if len(ticks) < 2:
+            return
+        valuations = self.valuation_engine.get_valuation_history([received_at for received_at, _ in ticks], timedelta(seconds=HISTORY_ROUND_WINDOW), before)
+        history = {}
+        for book_id, book_return, benchmark_return, observed_at in historical_observations(ticks, valuations):
+            book = history.get(book_id)
+            if book is None:
+                book = history[book_id] = RollingAlphaBeta(self.window)
+            book.add(book_return, benchmark_return, observed_at)
+        with self._lock:
+            for book_id, book in history.items():
+                live = self._books.get(book_id)
+                if live:
+                    for book_return, benchmark_return in live.pairs:
+                        book.add(book_return, benchmark_return, live.updated_at)
+                self._books[book_id] = book
+        self.log.info("book_metrics_backfilled", books=len(history), ticks=len(ticks))
 
     def alpha_beta_by_book(self):
         with self._lock:
@@ -103,21 +175,4 @@ class BookMetrics:
                 {"book_id": book_id, "alpha": alpha, "beta": beta, "observations": observations, "updated_at": updated_at}
                 for book_id, alpha, beta, observations, updated_at in metrics
             ],
-        }
-
-    def _book_returns(self, current):
-        """Single pass over the cycle: per book start value and PnL change of trades present in both cycles"""
-        start_value, pnl_change = defaultdict(float), defaultdict(float)
-        previous_trades = self._previous_trades
-        for trade_id, (book_id, unrealized_pnl, _) in current.items():
-            previous = previous_trades.get(trade_id)
-            if previous is None:
-                continue
-            _, previous_pnl, previous_value = previous
-            start_value[book_id] += previous_value
-            pnl_change[book_id] += unrealized_pnl - previous_pnl
-        return {
-            book_id: calculate_return(value, value + pnl_change[book_id])
-            for book_id, value in start_value.items()
-            if value > 0
         }

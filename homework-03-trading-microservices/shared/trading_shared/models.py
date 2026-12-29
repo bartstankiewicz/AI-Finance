@@ -1,7 +1,7 @@
-from sqlalchemy import BigInteger, Text, Numeric, DateTime, Boolean, ForeignKey, Index
+from sqlalchemy import BigInteger, Text, Numeric, Date, DateTime, Boolean, ForeignKey, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 import uuid
 
@@ -44,16 +44,25 @@ class Trades(Base):
     close_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_settled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     source: Mapped[str] = mapped_column(Text, nullable=False, default="GENERATED")
+    market_data_source: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    price_timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     client_request_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True, unique=True)
     underlying_symbol: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     option_type: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     strike: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     maturity_years: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
+    coupon_rate: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
+    face_value: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     volatility: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     notional: Mapped[Optional[int]] = mapped_column(Numeric, nullable=True)
     fixed_rate: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     payments_per_year: Mapped[Optional[int]] = mapped_column(Numeric, nullable=True)
     direction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    discount_curve: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    forward_curve: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    dividend_yield: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
+    contract_size: Mapped[Optional[float]] = mapped_column(Numeric, nullable=True)
     trade_metadata: Mapped[Optional[dict]] = mapped_column("metadata", JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))

@@ -6,7 +6,7 @@ import PopupWindow from '../../components/PopupWindow.jsx'
 import QueryNotice from '../../components/QueryNotice.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
-import TableFilters, { NoMatches } from '../../components/TableFilters.jsx'
+import { NoMatches } from '../../components/TableFilters.jsx'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
 import usePersistentState from '../../hooks/usePersistentState.js'
 import usePolling from '../../hooks/usePolling.js'
@@ -14,7 +14,7 @@ import useTableView from '../../hooks/useTableView.js'
 import { getTrades } from '../../api/blotter.js'
 import { ASSET_CLASSES } from '../../constants.js'
 import { formatDateTime, formatNumber, shortId } from '../../utils/format.js'
-import TradeDetails from './TradeDetails.jsx'
+import { curveLabel } from '../market-data/rateCurves.js'
 import './TradesWindow.scss'
 
 const TRADES_POLL_MS = 5000 // only to pick up new/closed trades - values are overlaid live from SSE
@@ -74,6 +74,10 @@ function useTradeRows(trades, byTrade, watchSet) {
                 unrealized_pnl: valuation.unrealized_pnl,
                 realized_pnl: valuation.realized_pnl,
                 total_pnl: valuation.total_pnl,
+                ...(valuation.pv_fixed_leg !== undefined && { pv_fixed_leg: valuation.pv_fixed_leg }),
+                ...(valuation.pv_floating_leg !== undefined && { pv_floating_leg: valuation.pv_floating_leg }),
+                ...(valuation.par_rate !== undefined && { par_rate: valuation.par_rate }),
+                ...(valuation.curves_as_of !== undefined && { curves_as_of: valuation.curves_as_of }),
               }),
               watched,
               settlement: settlementOf(trade),
@@ -86,7 +90,7 @@ function useTradeRows(trades, byTrade, watchSet) {
   }, [trades, byTrade, watchSet])
 }
 
-export default function TradesWindow({ session, books, live, watchlist, onToggleWatch, onScopeChange, onClosed }) {
+export default function TradesWindow({ session, books, live, watchlist, onToggleWatch, onOpenTrade, onScopeChange, onClosed }) {
   const bookName = books.find((b) => b.book_id === session.bookId)?.name
   const title = `Trades – ${session.bookId ? bookName ?? shortId(session.bookId) : 'All books'}`
   return (
@@ -98,16 +102,16 @@ export default function TradesWindow({ session, books, live, watchlist, onToggle
         live={live}
         watchlist={watchlist}
         onToggleWatch={onToggleWatch}
+        onOpenTrade={onOpenTrade}
         onScopeChange={onScopeChange}
       />
     </PopupWindow>
   )
 }
 
-function TradesView({ title, bookId, books, live, watchlist, onToggleWatch, onScopeChange }) {
+function TradesView({ title, bookId, books, live, watchlist, onToggleWatch, onOpenTrade, onScopeChange }) {
   const [tab, setTab] = useState('ACTIVE')
   const [limit, setLimit] = usePersistentState('blotter.trades.limit', 500)
-  const [selected, setSelected] = useState(null) // row snapshot - details of closed trades fall back to it
   const bookNames = Object.fromEntries(books.map((book) => [book.book_id, book.name]))
 
   return (
@@ -153,27 +157,15 @@ function TradesView({ title, bookId, books, live, watchlist, onToggleWatch, onSc
         bookNames={bookNames}
         live={live}
         watchlist={watchlist}
-        onSelect={setSelected}
+        onOpenTrade={onOpenTrade}
         onToggleWatch={onToggleWatch}
       />
-
-      {selected && (
-        <TradeDetails
-          key={selected.trade_id}
-          tradeId={selected.trade_id}
-          row={selected}
-          live={live.byTrade[selected.trade_id]}
-          isLive={live.status === 'CONNECTED' || live.status === 'CONNECTING'}
-          bookNames={bookNames}
-          onClose={() => setSelected(null)}
-        />
-      )}
     </div>
   )
 }
 
 // Remounted per tab + scope (key), so each keeps its own column layout, sort and filters
-function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect, onToggleWatch }) {
+function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onOpenTrade, onToggleWatch }) {
   const [pageSize, setPageSize] = usePersistentState('blotter.trades.pageSize', PAGE_SIZE_OPTIONS[0])
   const [compact, setCompact] = usePersistentState('blotter.trades.compact', false)
   const [page, setPage] = useState(1)
@@ -228,6 +220,11 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
       { key: 'trade_currency', label: 'Ccy', sortable: true },
       { key: 'status', label: 'Status', sortable: true, filter: 'prefix', className: statusClass },
       { key: 'fair_value', label: 'Fair Value', format: formatNumber, sortable: true, numeric: true, className: isLive ? undefined : 'is-stale' },
+      { key: 'pv_fixed_leg', label: 'PV Fixed Leg', format: formatNumber, sortable: true, numeric: true, className: isLive ? undefined : 'is-stale' },
+      { key: 'pv_floating_leg', label: 'PV Floating Leg', format: formatNumber, sortable: true, numeric: true, className: isLive ? undefined : 'is-stale' },
+      { key: 'par_rate', label: 'Par Rate', format: (v) => `${(v * 100).toFixed(4)}%`, sortable: true, numeric: true, className: isLive ? undefined : 'is-stale' },
+      { key: 'discount_curve', label: 'Discount Curve', format: (v) => curveLabel(null, v), value: (row) => curveLabel(null, row.discount_curve) ?? '', sortable: true, filter: 'text' },
+      { key: 'forward_curve', label: 'Forward Curve', format: (v) => curveLabel(null, v), value: (row) => curveLabel(null, row.forward_curve) ?? '', sortable: true, filter: 'text' },
       { key: 'unrealized_pnl', label: 'Unrealized', format: formatNumber, sortable: true, numeric: true, className: (row) => liveCell(row.unrealized_pnl) },
       { key: 'realized_pnl', label: 'Realized', format: formatNumber, sortable: true, numeric: true, className: (row) => pnlClass(row.realized_pnl) },
       { key: 'total_pnl', label: 'Total PnL', format: formatNumber, sortable: true, numeric: true, className: (row) => liveCell(row.total_pnl) },
@@ -239,11 +236,11 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
         key: 'details',
         label: 'Details',
         render: (row) => (
-          <button className="btn" onClick={() => onSelect(row)}>Details</button>
+          <button className="btn" onClick={(e) => onOpenTrade(row, e.currentTarget.ownerDocument.defaultView)}>Details</button>
         ),
       },
     ]
-  }, [isLive, bookNamesId, onToggleWatch, onSelect])
+  }, [isLive, bookNamesId, onToggleWatch, onOpenTrade])
 
   const layout = useColumnLayout(storageKey, columns, DEFAULT_COLUMNS[tab], DEFAULT_PINNED)
   const view = useTableView(storageKey, layout.columns, rows, DEFAULT_SORT)
@@ -253,6 +250,7 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
     view.setFilters(next)
     setPage(1)
   }
+  const setFilter = (key, value) => setFilters({ ...view.filters, [key]: value })
 
   // Clamp, because a refresh can shrink the list below the current page
   const current = Math.min(page, pageCountOf(view.rows.length, pageSize))
@@ -268,7 +266,6 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
         impact="Fair value and PnL are NOT updating – highlighted values are the last known ones"
       />
       <div className="trades-window__toolbar">
-        <TableFilters columns={layout.columns} filters={view.filters} onChange={setFilters} />
         <label className="trades-window__control">
           Rows per page
           <select
@@ -294,7 +291,9 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onSelect,
         rows={pageRows}
         rowKey="trade_id"
         sort={view.sort}
-        onSort={view.toggleSort}
+        onSortChange={view.setSort}
+        filters={view.filters}
+        onFilterChange={setFilter}
         onMoveColumn={layout.move}
         loading={trades.loading}
         footer={

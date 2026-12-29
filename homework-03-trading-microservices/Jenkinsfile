@@ -1,0 +1,59 @@
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+  }
+
+  stages {
+    stage('Service tests') {
+      steps {
+        script {
+          def projectDir = (fileExists('docker-compose.yml') && fileExists('services')) ? '.' : 'homework-03-trading-microservices'
+
+          if (!fileExists("${projectDir}/services")) {
+            error('Could not locate the trading microservices project')
+          }
+
+          dir(projectDir) {
+            def testDirs = sh(
+              script: "find services -type d -name tests -print | sort",
+              returnStdout: true
+            ).trim().split('\n').findAll { it?.trim() }
+
+            if (testDirs.isEmpty()) {
+              error('No service test directories found under services/')
+            }
+
+            def testJobs = [:]
+            testDirs.each { testDir ->
+              def currentTestDir = testDir
+              def serviceDir = currentTestDir.substring(0, currentTestDir.lastIndexOf('/'))
+              def serviceName = serviceDir.substring(serviceDir.lastIndexOf('/') + 1)
+
+              testJobs[serviceName] = {
+                withEnv([
+                  "TEST_DIR=${currentTestDir}",
+                  "SERVICE_DIR=${serviceDir}"
+                ]) {
+                  sh '''
+                    set -eu
+                    venv="$(mktemp -d)"
+                    trap 'rm -rf "$venv"' EXIT
+                    python3 -m venv "$venv"
+                    if [ -f "$SERVICE_DIR/requirements.txt" ]; then
+                      "$venv/bin/python" -m pip install -q -r "$SERVICE_DIR/requirements.txt"
+                    fi
+                    "$venv/bin/python" -m unittest discover -s "$TEST_DIR" -v
+                  '''
+                }
+              }
+            }
+
+            parallel testJobs
+          }
+        }
+      }
+    }
+  }
+}

@@ -11,6 +11,7 @@ const PAGE_ICONS = {
   'Market Data': 'marketData',
   'Pricing Data': 'pricing',
   'Books': 'books',
+  'Trading Ticket': 'tradingTicket',
   'Trade Generation': 'tradeGeneration',
   'Trade Action': 'tradeAction',
   'Blotter': 'blotter',

@@ -7,6 +7,9 @@ from persistence import Persistence
 
 # Curve tenors in years; yearly points cover annual IRS payments
 RATE_TENORS = {f"{year}Y": float(year) for year in range(1, 11)}
+
+# Tick 'source' of simulated data; trades priced from it get Trades.market_data_source = GENERATED
+SOURCE = "GENERATED"
 # Initial interest rate per currency (annual compounding), used when DB has no FX tick yet
 INITIAL_RATES = {"USD": 0.042, "EUR": 0.027}
 # USD zero-yield spread over the GOVT tick yield per tenor: upward sloping, flattening at the long end
@@ -141,6 +144,7 @@ class MarketDataGenerator:
             "timestamp": event_time,
             "asset_class": self.asset_class,
             "symbol": self.symbol,
+            "source": SOURCE,
             "currency": self.currency,
             **self._price_fields(),
             **self._extra_fields(),
@@ -201,7 +205,7 @@ class EquityMarketDataGenerator(MarketDataGenerator):
 
 class FixedIncomeMarketDataGenerator(MarketDataGenerator):
     """Bond market inputs: face value + yield; PV (fair value) is computed in pricing-service"""
-    asset_class = "FIXED_INCOME"
+    asset_class = "BOND"
     symbol = "GOVT"
     currency = "PERCENT_OF_PAR"
     initial_price = 100.0
@@ -222,7 +226,7 @@ class FixedIncomeMarketDataGenerator(MarketDataGenerator):
 
 class ForexMarketDataGenerator(MarketDataGenerator):
     """Spot random walk; domestic/foreign rates are the current InterestRates of the pair currencies"""
-    asset_class = "FOREX"
+    asset_class = "FX"
     symbol = "EUR/USD"
     initial_price = 1.2
     decimal_places = 4

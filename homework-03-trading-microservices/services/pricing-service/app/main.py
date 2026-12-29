@@ -2,10 +2,12 @@ import sys
 import threading
 import structlog
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
 from shared.trading_shared.bottle_server import run_server
+from shared.trading_shared.db import wait_for_db
 from shared.trading_shared.logging_config import configure_logging
 from shared.trading_shared.audit import log_audit_error, AuditEventType
 
@@ -18,7 +20,7 @@ from pnl_quotes import PnLServices, PNL_SERVICES
 from book_metrics import BookMetrics
 from config import (
     HOST, PORT, VALUATION_INTERVAL, SERVICE_NAME,
-    BENCHMARK_SYMBOL, ALPHA_BETA_WINDOW,
+    BENCHMARK_SYMBOL, BENCHMARK_SOURCE, ALPHA_BETA_WINDOW,
 )
 
 log = structlog.get_logger()
@@ -58,7 +60,8 @@ def pricing_service_active_trades(pnl_services, persistence, publisher, book_met
             except Exception:
                 log.exception("Error processing active trades", asset_class=asset_class)
         try:
-            book_metrics.update(cycle_valuations)
+            active_trade_ids = set().union(*(pnl_services.active_trade_ids(asset_class) for asset_class in ASSET_CLASSES))
+            book_metrics.update(cycle_valuations, active_trade_ids)
         except Exception:
             log.exception("Error updating book metrics")
         for valuation in attach_alpha_beta(book_metrics, cycle_valuations):
@@ -78,6 +81,13 @@ def pricing_service_close_trades(pnl_services, publisher, book_metrics, executor
         stop.wait(VALUATION_INTERVAL)
 
 
+def load_book_history(book_metrics, started_at):
+    try:
+        book_metrics.backfill(started_at)
+    except Exception:
+        log.exception("Error loading book metrics history")
+
+
 def push_valuations(persistence):
     try:
         persistence.push_valuations()
@@ -94,14 +104,16 @@ def push_to_db(persistence, stop):
 if __name__ == '__main__':
     configure_logging(SERVICE_NAME)
     stop = threading.Event()
+    wait_for_db(stop)
     publisher = ValuationPublisher()
     persistence = Persistence()
     market_data_client = MarketDataClient()
     valuation_engine = ValuationEngine(persistence, market_data_client)
     pnl_services = PnLServices(valuation_engine)
-    book_metrics = BookMetrics(valuation_engine, BENCHMARK_SYMBOL, ALPHA_BETA_WINDOW)
-    app = PricingServiceApi(publisher, valuation_engine, book_metrics)
+    book_metrics = BookMetrics(valuation_engine, BENCHMARK_SYMBOL, ALPHA_BETA_WINDOW, BENCHMARK_SOURCE)
+    app = PricingServiceApi(publisher, valuation_engine, book_metrics, pnl_services.services["IRS"])
 
+    started_at = datetime.now(timezone.utc)  # history = everything stored before the live stream starts
     market_data_client.start()
 
     executor = ThreadPoolExecutor(max_workers=len(ASSET_CLASSES))
@@ -109,6 +121,7 @@ if __name__ == '__main__':
         threading.Thread(target=pricing_service_active_trades, args=(pnl_services, persistence, publisher, book_metrics, market_data_client, executor, stop), name="valuation-active", daemon=True),
         threading.Thread(target=pricing_service_close_trades, args=(pnl_services, publisher, book_metrics, executor, stop), name="valuation-closed", daemon=True),
         threading.Thread(target=push_to_db, args=(persistence, stop), name="db-push", daemon=True),
+        threading.Thread(target=load_book_history, args=(book_metrics, started_at), name="book-history", daemon=True),
     ]
     for thread in threads:
         thread.start()

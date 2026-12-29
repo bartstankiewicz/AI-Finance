@@ -1,6 +1,15 @@
 @use 'sass:list';
 @use '../../styles/variables' as *;
 
+// Per-trade popup opened by the Details button
+.trade-details-window {
+  display: flex;
+  flex-direction: column;
+  gap: $gap;
+  min-height: 100vh;
+  padding: $gap * 1.5;
+}
+
 .trades-window {
   display: flex;
   flex-direction: column;
@@ -32,11 +41,8 @@
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
+    justify-content: flex-end;
     gap: $gap;
-
-    .table-filters {
-      flex: 1;
-    }
   }
 
   // Segmented Active / History / Watchlist / All switch

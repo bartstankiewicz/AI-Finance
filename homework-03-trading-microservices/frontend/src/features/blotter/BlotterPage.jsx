@@ -5,12 +5,10 @@ import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
 import { NoMatches } from '../../components/TableFilters.jsx'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
-import usePersistentState from '../../hooks/usePersistentState.js'
 import usePolling from '../../hooks/usePolling.js'
 import useTableView from '../../hooks/useTableView.js'
 import { getBooksSummary } from '../../api/blotter.js'
 import { getBookMetrics } from '../../api/pricing.js'
-import { ASSET_CLASSES } from '../../constants.js'
 import { formatAlpha, formatNumber, shortId } from '../../utils/format.js'
 import { useBlotterSessions } from './BlotterSessions.jsx'
 import { formatPnl } from './formatPnl.jsx'
@@ -23,32 +21,6 @@ const BOOK_METRICS_POLL_MS = 5000
 const STORAGE_KEY = 'blotter.books'
 const DEFAULT_COLUMNS = ['name', 'expected_asset_class', 'active_trades', 'realized_pnl', 'unrealized_pnl', 'total_pnl', 'alpha', 'beta', 'trades']
 const DEFAULT_PINNED = ['name']
-const EMPTY_FILTERS = { bookId: '', assetClass: '' }
-
-function BookFilters({ books, filters, onChange }) {
-  const setFilter = (key, value) => onChange({ ...filters, [key]: value })
-  const isEmpty = !filters.bookId && !filters.assetClass
-
-  return (
-    <div className="blotter-filters">
-      <label>
-        Book
-        <select className="input" value={filters.bookId} onChange={(e) => setFilter('bookId', e.target.value)}>
-          <option value="">All books</option>
-          {books.map((book) => <option key={book.book_id} value={book.book_id}>{book.name}</option>)}
-        </select>
-      </label>
-      <label>
-        Asset class
-        <select className="input" value={filters.assetClass} onChange={(e) => setFilter('assetClass', e.target.value)}>
-          <option value="">All asset classes</option>
-          {ASSET_CLASSES.map((assetClass) => <option key={assetClass}>{assetClass}</option>)}
-        </select>
-      </label>
-      <button className="btn" disabled={isEmpty} onClick={() => onChange(EMPTY_FILTERS)}>Clear filters</button>
-    </div>
-  )
-}
 
 // Book unrealized PnL is live once every active trade of the book has a streamed valuation;
 // until then (first seconds after opening) the DB aggregate from /books/summary is shown.
@@ -79,7 +51,6 @@ export default function BlotterPage() {
   const books = usePolling(getBooksSummary, BOOKS_POLL_MS)
   const metrics = usePolling(getBookMetrics, BOOK_METRICS_POLL_MS)
   const { sessions, blocked, openSession } = useBlotterSessions()
-  const [savedFilters, setFilters] = usePersistentState(`${STORAGE_KEY}.selection`, EMPTY_FILTERS)
 
   const bookRows = withBookMetrics(withLiveBookPnl(books.data ?? [], byTrade), metrics.data?.book_metrics)
   const metricsCell = metrics.error ? 'is-stale' : undefined
@@ -92,9 +63,9 @@ export default function BlotterPage() {
   const liveCell = isLive ? undefined : 'is-stale'
 
   const bookColumns = [
-    { key: 'name', label: 'Book', sortable: true },
+    { key: 'name', label: 'Book', sortable: true, filter: 'text' },
     { key: 'book_id', label: 'Book ID', format: shortId, sortable: true },
-    { key: 'expected_asset_class', label: 'Asset Class', sortable: true },
+    { key: 'expected_asset_class', label: 'Asset Class', sortable: true, filter: 'text' },
     { key: 'active_trades', label: 'Active Trades', sortable: true, numeric: true },
     { key: 'realized_pnl', label: 'Realized PnL', format: formatPnl, sortable: true, numeric: true },
     { key: 'unrealized_pnl', label: 'Unrealized PnL', format: formatPnl, className: liveCell, sortable: true, numeric: true },
@@ -117,18 +88,9 @@ export default function BlotterPage() {
     },
   ]
 
-  // A remembered book may have been deleted since - then it no longer filters anything
-  const bookId = bookRows.some((book) => book.book_id === savedFilters.bookId) ? savedFilters.bookId : ''
-  const filters = { bookId, assetClass: savedFilters.assetClass ?? '' }
-  const filteredRows = bookRows.filter(
-    (book) =>
-      (!filters.bookId || book.book_id === filters.bookId) &&
-      (!filters.assetClass || book.expected_asset_class === filters.assetClass),
-  )
-
   const layout = useColumnLayout(STORAGE_KEY, bookColumns, DEFAULT_COLUMNS, DEFAULT_PINNED)
-  const view = useTableView(STORAGE_KEY, layout.columns, filteredRows)
-  const hasFilters = Boolean(filters.bookId || filters.assetClass)
+  const view = useTableView(STORAGE_KEY, layout.columns, bookRows)
+  const hasFilters = Object.values(view.filters).some(Boolean)
 
   return (
     <>
@@ -151,7 +113,6 @@ export default function BlotterPage() {
         </div>
         {blocked && <p className="error">Popup blocked – allow popups for this site to open trade windows.</p>}
         <div className="blotter-toolbar blotter-toolbar--filters">
-          <BookFilters books={books.data ?? []} filters={filters} onChange={setFilters} />
           <ColumnSettings layout={layout} />
         </div>
         <QueryNotice what="books" service="Blotter Service" error={books.error} updatedAt={books.updatedAt} />
@@ -161,12 +122,14 @@ export default function BlotterPage() {
           rows={view.rows}
           rowKey="book_id"
           sort={view.sort}
-          onSort={view.toggleSort}
+          onSortChange={view.setSort}
+          filters={view.filters}
+          onFilterChange={view.setFilter}
           onMoveColumn={layout.move}
           loading={books.loading}
           emptyMessage={
             books.error ? 'Books unavailable'
-              : hasFilters && bookRows.length > 0 ? <NoMatches onClear={() => setFilters(EMPTY_FILTERS)} />
+              : hasFilters && bookRows.length > 0 ? <NoMatches onClear={() => view.setFilters({})} />
                 : 'No books yet. Create one in the Books view.'
           }
         />

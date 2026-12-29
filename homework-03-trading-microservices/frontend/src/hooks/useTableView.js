@@ -48,5 +48,7 @@ export default function useTableView(storageKey, columns, rows, initialSort = NO
     else setSort(NO_SORT)
   }
 
-  return { rows: visible, sort, toggleSort, filters, setFilters }
+  const setFilter = (key, value) => setFilters({ ...filters, [key]: value })
+
+  return { rows: visible, sort, setSort, toggleSort, filters, setFilters, setFilter }
 }

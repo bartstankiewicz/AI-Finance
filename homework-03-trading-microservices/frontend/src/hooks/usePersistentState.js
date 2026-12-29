@@ -1,16 +1,28 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 
-// useState that survives unmounting (page switches) and refresh, kept per browser tab
-export default function usePersistentState(key, initialValue) {
+// useState that survives unmounting (page switches) and refresh; per browser tab (sessionStorage) unless storage = localStorage
+export default function usePersistentState(key, initialValue, storage = sessionStorage) {
   const [value, setValue] = useState(() => {
-    const stored = sessionStorage.getItem(key)
-    return stored === null ? initialValue : JSON.parse(stored)
+    const stored = storage.getItem(key)
+    if (stored === null) return initialValue
+    try {
+      return JSON.parse(stored)
+    } catch {
+      storage.removeItem(key)
+      return initialValue
+    }
   })
 
-  const setPersistentValue = (next) => {
-    setValue(next)
-    sessionStorage.setItem(key, JSON.stringify(next))
-  }
+  const setPersistentValue = useCallback(
+    (next) => {
+      setValue((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next
+        storage.setItem(key, JSON.stringify(resolved))
+        return resolved
+      })
+    },
+    [key, storage],
+  )
 
   return [value, setPersistentValue]
 }

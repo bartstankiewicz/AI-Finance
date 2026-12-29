@@ -15,8 +15,9 @@ export const getTrades = (filters = {}) => {
 // { trade, latest_valuation, valuation_history, audit_logs } or { error } (still HTTP 200) when no live valuation
 export const getTradeDetails = (tradeId) => getJson(`${BASE}/trades/${encodeURIComponent(tradeId)}`)
 
-export const getTradeAuditLogs = (tradeId) =>
-  getJson(`${BASE}/trades/${encodeURIComponent(tradeId)}/audit-logs`).then((res) => res.audit_logs)
+// One page (newest first): { audit_logs: [...], total }
+export const getTradeAuditLogs = (tradeId, { limit, offset }) =>
+  getJson(`${BASE}/trades/${encodeURIComponent(tradeId)}/audit-logs?limit=${limit}&offset=${offset}`)
 
 export const getBooksSummary = () => getJson(`${BASE}/books/summary`).then((res) => res.books)
 

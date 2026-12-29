@@ -25,6 +25,11 @@ $sidebar-collapsed-width: 56px;
     padding: 0;
     list-style: none;
     transition: opacity 0.15s ease;
+
+    li + li {
+      padding-top: 2px;
+      border-top: 1px solid $color-border;
+    }
   }
 
   &__toggle {
@@ -59,7 +64,7 @@ $sidebar-collapsed-width: 56px;
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 9px;
+    padding: 7px 9px;
     border: none;
     border-radius: 8px;
     background: none;

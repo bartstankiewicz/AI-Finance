@@ -3,6 +3,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
 from shared.trading_shared.bottle_server import run_server
+from shared.trading_shared.db import wait_for_db
 from shared.trading_shared.logging_config import configure_logging
 from shared.trading_shared.audit import log_audit_error, AuditEventType
 
@@ -89,6 +90,7 @@ def refresh_curves(curve_generator, persistence, publisher, latest_curves: Lates
 if __name__ == '__main__':
     configure_logging(SERVICE_NAME)
     stop = threading.Event()
+    wait_for_db(stop)
     latest_data = LatestValues()
     latest_curves = LatestValues()
 

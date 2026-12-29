@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
 from shared.trading_shared.audit import log_audit_error, AuditEventType
 from shared.trading_shared.db import SessionFactory
-from shared.trading_shared.models import Valuations, Trades
+from shared.trading_shared.models import MarketDataSpotPrices, Valuations, Trades
+from sqlalchemy import and_, or_
 
 from config import BATCH_SIZE, BUFFER_FLUSH_SIZE, MAX_BUFFER_SIZE, RECENT_CACHE_SIZE, PER_TRADE_CACHE_SIZE, MAX_CACHED_TRADES
 
@@ -29,12 +30,21 @@ TRADE_COLUMNS = (
     Trades.notional,
     Trades.fixed_rate,
     Trades.maturity_years,
+    Trades.coupon_rate,
+    Trades.face_value,
     Trades.payments_per_year,
     Trades.direction,
+    Trades.discount_curve,
+    Trades.forward_curve,
     Trades.trade_date,
     Trades.underlying_symbol,
     Trades.option_type,
     Trades.strike,
+    Trades.volatility,
+    Trades.market_data_source,
+    Trades.expiry_date,
+    Trades.dividend_yield,
+    Trades.contract_size,
 )
 
 ACTIVE = (Trades.status == "ACTIVE",)
@@ -204,13 +214,22 @@ class Persistence:
             "close_price": optional_float(row.close_price),
             "notional": optional_float(row.notional),
             "fixed_rate": optional_float(row.fixed_rate),
+            "coupon_rate": optional_float(row.coupon_rate),
+            "face_value": optional_float(row.face_value),
             "maturity_years": optional_float(row.maturity_years),
             "payments_per_year": int(row.payments_per_year) if row.payments_per_year is not None else None,
             "direction": row.direction,
+            "discount_curve": row.discount_curve,
+            "forward_curve": row.forward_curve,
             "trade_date": row.trade_date,
             "underlying_symbol": row.underlying_symbol,
             "option_type": row.option_type,
             "strike": optional_float(row.strike),
+            "volatility": optional_float(row.volatility),
+            "market_data_source": row.market_data_source,
+            "expiry_date": row.expiry_date,
+            "dividend_yield": optional_float(row.dividend_yield),
+            "contract_size": optional_float(row.contract_size),
         }
 
     def _query_trades(self, conditions):
@@ -267,6 +286,46 @@ class Persistence:
             )
             return [self._valuation_to_dict(record) for record in query]
 
+    def get_benchmark_history(self, symbol, source, before, limit):
+        """Last `limit` ticks stored before `before` as ascending [(received_at, spot)]; v1 ticks without received_at are skipped"""
+        received_at = MarketDataSpotPrices.raw_payload["received_at"].as_string()
+        with SessionFactory() as session:
+            rows = (
+                session.query(received_at, MarketDataSpotPrices.spot)
+                .filter(
+                    MarketDataSpotPrices.symbol == symbol,
+                    MarketDataSpotPrices.source == source,
+                    MarketDataSpotPrices.spot > 0,
+                    MarketDataSpotPrices.created_at < before,
+                    received_at.isnot(None),
+                )
+                .order_by(MarketDataSpotPrices.event_id.desc())
+                .limit(limit)
+                .all()
+            )
+        return [(datetime.fromisoformat(received), float(spot)) for received, spot in reversed(rows)]
+
+    def get_valuation_history(self, round_starts, round_window, before):
+        """Active valuations made within `round_window` after each of `round_starts`, streamed ascending by time:
+        (valuation_time, trade_id, book_id, unrealized_pnl, fair_value)"""
+        round_conditions = []
+        for start in round_starts:
+            end = start + round_window
+            round_conditions.append(and_(
+                Valuations.valuation_time >= start,
+                Valuations.valuation_time < end,
+            ))
+        in_rounds = or_(*round_conditions)
+        with SessionFactory() as session:
+            query = (
+                session.query(Valuations.valuation_time, Valuations.trade_id, Valuations.book_id, Valuations.unrealized_pnl, Valuations.fair_value)
+                .filter(in_rounds, Valuations.valuation_time < before, Valuations.valuation_payload["valuation_status"].as_string() == "LIVE")
+                .order_by(Valuations.valuation_time)
+                .yield_per(BATCH_SIZE)
+            )
+            for time, trade_id, book_id, pnl, fair_value in query:
+                yield time, str(trade_id), str(book_id), float(pnl), float(fair_value)
+
     def get_all_valuations(self):
         """Latest valuations, served from ValuationCache"""
         return list(self.valuation_cache.latest())
@@ -277,6 +336,7 @@ class Persistence:
 
     @staticmethod
     def _valuation_to_dict(record):
+        payload = record.valuation_payload or {}
         return {
             "valuation_id": str(record.valuation_id),
             "trade_id": str(record.trade_id),
@@ -291,5 +351,12 @@ class Persistence:
             "currency": record.currency,
             "alpha": float(record.alpha) if record.alpha is not None else None,
             "beta": float(record.beta) if record.beta is not None else None,
-            "valuation_status": (record.valuation_payload or {}).get("valuation_status"),
+            "valuation_status": payload.get("valuation_status"),
+            "market_data_source": payload.get("market_data_source"),
+            "discount_curve": payload.get("discount_curve"),
+            "forward_curve": payload.get("forward_curve"),
+            "pv_fixed_leg": payload.get("pv_fixed_leg"),
+            "pv_floating_leg": payload.get("pv_floating_leg"),
+            "par_rate": payload.get("par_rate"),
+            "curves_as_of": payload.get("curves_as_of"),
         }
