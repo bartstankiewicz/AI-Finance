@@ -2,15 +2,17 @@ from bottle import Bottle, request, response
 import structlog
 
 from ticket import TradeTicketUnavailable
+from trade_closer import TradeCloseUnavailable
 
 
 class TradeGeneratorApi(Bottle):
-    def __init__(self, action_client, publisher, ticket_service, market_data_requester):
+    def __init__(self, action_client, publisher, ticket_service, market_data_requester, close_service):
         super().__init__()
         self.generation_status = action_client
         self.publisher = publisher
         self.ticket_service = ticket_service
         self.market_data_requester = market_data_requester
+        self.close_service = close_service
         self.log = structlog.get_logger()
         self.route('/health', method='GET', callback=self.health)
         self.route('/generate-once', method='POST', callback=self.generate_once)
@@ -22,6 +24,7 @@ class TradeGeneratorApi(Bottle):
         self.route('/actions/stream', method='GET', callback=self.actions_stream)
         self.route('/trade-tickets', method='POST', callback=self.trade_ticket)
         self.route('/trade-tickets/options', method='GET', callback=self.trade_ticket_options)
+        self.route('/trades/<trade_id>/close', method='POST', callback=self.close_trade)
         self.route('/market-data/quotes', method='POST', callback=self.request_market_data_quotes)
 
     def health(self):
@@ -99,6 +102,19 @@ class TradeGeneratorApi(Bottle):
     def trade_ticket_options(self):
         """Choices accepted by POST /trade-tickets"""
         return self.ticket_service.options()
+
+    def close_trade(self, trade_id):
+        """Manual close of an ACTIVE trade: validated against blotter, CLOSE_TRADE pushed to trade-action-service"""
+        try:
+            result = self.close_service.close(trade_id)
+        except TradeCloseUnavailable as e:
+            response.status = 503
+            return {"error": str(e)}
+        except ValueError as e:
+            response.status = 400
+            return {"error": str(e)}
+        response.status = 202
+        return {"message": "Trade close accepted", **result}
 
     def request_market_data_quotes(self):
         """Request one-shot provider quotes (no watchlist change); ticks arrive over the market-data SSE stream"""

@@ -1,6 +1,7 @@
 import ColumnSettings from '../../components/ColumnSettings.jsx'
 import DataTable from '../../components/DataTable.jsx'
 import QueryNotice from '../../components/QueryNotice.jsx'
+import StatusBadge from '../../components/StatusBadge.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
 import { NoMatches } from '../../components/TableFilters.jsx'
@@ -19,7 +20,7 @@ const BOOKS_POLL_MS = 5000
 // Half of TICK_INTERVAL - book metrics change once per tick round
 const BOOK_METRICS_POLL_MS = 5000
 const STORAGE_KEY = 'blotter.books'
-const DEFAULT_COLUMNS = ['name', 'expected_asset_class', 'active_trades', 'realized_pnl', 'unrealized_pnl', 'total_pnl', 'alpha', 'beta', 'trades']
+const DEFAULT_COLUMNS = ['name', 'expected_asset_class', 'is_active', 'active_trades', 'realized_pnl', 'unrealized_pnl', 'total_pnl', 'alpha', 'beta', 'trades']
 const DEFAULT_PINNED = ['name']
 
 // Book unrealized PnL is live once every active trade of the book has a streamed valuation;
@@ -66,6 +67,14 @@ export default function BlotterPage() {
     { key: 'name', label: 'Book', sortable: true, filter: 'text' },
     { key: 'book_id', label: 'Book ID', format: shortId, sortable: true },
     { key: 'expected_asset_class', label: 'Asset Class', sortable: true, filter: 'text' },
+    {
+      key: 'is_active',
+      label: 'Status',
+      sortable: true,
+      filter: 'prefix',
+      value: (row) => (row.is_active ? 'ACTIVE' : 'INACTIVE'),
+      format: (v) => <StatusBadge status={v ? 'UP' : 'DOWN'}>{v ? 'ACTIVE' : 'INACTIVE'}</StatusBadge>,
+    },
     { key: 'active_trades', label: 'Active Trades', sortable: true, numeric: true },
     { key: 'realized_pnl', label: 'Realized PnL', format: formatPnl, sortable: true, numeric: true },
     { key: 'unrealized_pnl', label: 'Unrealized PnL', format: formatPnl, className: liveCell, sortable: true, numeric: true },

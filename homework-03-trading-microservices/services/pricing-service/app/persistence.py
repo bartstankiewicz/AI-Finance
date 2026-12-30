@@ -10,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 from shared.trading_shared.audit import log_audit_error, AuditEventType
 from shared.trading_shared.db import SessionFactory
 from shared.trading_shared.models import MarketDataSpotPrices, Valuations, Trades
-from sqlalchemy import and_, or_
 
 from config import BATCH_SIZE, BUFFER_FLUSH_SIZE, MAX_BUFFER_SIZE, RECENT_CACHE_SIZE, PER_TRADE_CACHE_SIZE, MAX_CACHED_TRADES
 
@@ -305,26 +304,21 @@ class Persistence:
             )
         return [(datetime.fromisoformat(received), float(spot)) for received, spot in reversed(rows)]
 
-    def get_valuation_history(self, round_starts, round_window, before):
-        """Active valuations made within `round_window` after each of `round_starts`, streamed ascending by time:
-        (valuation_time, trade_id, book_id, unrealized_pnl, fair_value)"""
-        round_conditions = []
-        for start in round_starts:
-            end = start + round_window
-            round_conditions.append(and_(
-                Valuations.valuation_time >= start,
-                Valuations.valuation_time < end,
-            ))
-        in_rounds = or_(*round_conditions)
+    def get_valuation_history(self, start, before):
+        """Valuations (LIVE and SETTLED) stored in [start, before), streamed ascending by time:
+        (valuation_time, trade_id, book_id, unrealized_pnl, fair_value, valuation_status)"""
         with SessionFactory() as session:
             query = (
-                session.query(Valuations.valuation_time, Valuations.trade_id, Valuations.book_id, Valuations.unrealized_pnl, Valuations.fair_value)
-                .filter(in_rounds, Valuations.valuation_time < before, Valuations.valuation_payload["valuation_status"].as_string() == "LIVE")
+                session.query(
+                    Valuations.valuation_time, Valuations.trade_id, Valuations.book_id, Valuations.unrealized_pnl,
+                    Valuations.fair_value, Valuations.valuation_payload["valuation_status"].as_string(),
+                )
+                .filter(Valuations.valuation_time >= start, Valuations.valuation_time < before)
                 .order_by(Valuations.valuation_time)
                 .yield_per(BATCH_SIZE)
             )
-            for time, trade_id, book_id, pnl, fair_value in query:
-                yield time, str(trade_id), str(book_id), float(pnl), float(fair_value)
+            for time, trade_id, book_id, pnl, fair_value, status in query:
+                yield time, str(trade_id), str(book_id), float(pnl), float(fair_value), status
 
     def get_all_valuations(self):
         """Latest valuations, served from ValuationCache"""

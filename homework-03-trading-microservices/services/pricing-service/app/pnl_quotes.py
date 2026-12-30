@@ -30,6 +30,29 @@ class SwapQuote(NamedTuple):
     details: dict
 
 
+class SkipFailedValuation:
+    """Guards one trade's valuation: ValueError (bad data) is logged as a warning and suppressed,
+    any other Exception is logged as an error and propagates"""
+
+    def __init__(self, log, asset_class, trade_id):
+        self.log = log
+        self.asset_class = asset_class
+        self.trade_id = trade_id
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type is None:
+            return False
+        if issubclass(exc_type, ValueError):
+            self.log.warning("valuation_skipped", asset_class=self.asset_class, trade_id=self.trade_id, exc_info=exc_value)
+            return True
+        if issubclass(exc_type, Exception):
+            self.log.error("valuation_failed", asset_class=self.asset_class, trade_id=self.trade_id, exc_info=exc_value)
+        return False
+
+
 class PnLService(ABC):
     asset_class = None
     multiplier = 1.0
@@ -88,17 +111,30 @@ class PnLService(ABC):
     def iter_active(self):
         trades = self.valuation_engine.get_active_trades(self.asset_class)
         for trade, market_data in self._with_changed_market_data(trades):
-            quote = self._quote_or_skip(market_data, trade)
-            if quote is not None:
+            with self._skip_failed_valuation(trade):
+                quote = self.quote(market_data, trade)
                 yield self._valuation(trade, quote.fair_value, unrealized_pnl=self.unrealized_pnl(trade, quote))
 
     def iter_closed(self):
+        """Closed trades settle at their close_price; without one (manual close) at the current model price"""
+        without_close_price = []
         for trade in self.valuation_engine.get_closed_trades(self.asset_class):
             close_price = trade["close_price"]
             if close_price is None:
+                without_close_price.append(trade)
                 continue
             realized_pnl = self.calculate_pnl(trade, close_price)
             yield self._valuation(trade, close_price * trade["quantity"], realized_pnl=realized_pnl)
+        yield from self._closed_at_market(without_close_price)
+
+    def _closed_at_market(self, trades):
+        """Realized PnL at the current model price (the one unrealized PnL was measured against);
+        trades without market data stay unsettled and are retried next cycle"""
+        for trade, market_data in self._with_market_data(trades):
+            with self._skip_failed_valuation(trade):
+                quote = self.quote(market_data, trade)
+                realized_pnl = self.calculate_pnl(trade, quote.reference_price)
+                yield self._valuation(trade, quote.fair_value, realized_pnl=realized_pnl)
 
     def trade_multiplier(self, trade):
         return self.multiplier
@@ -170,12 +206,8 @@ class PnLService(ABC):
             yield trade, market_data
         self._valued_on = valued_on
 
-    def _quote_or_skip(self, market_data, trade):
-        try:
-            return self.quote(market_data, trade)
-        except (ValueError, KeyError, TypeError):
-            self.log.warning("valuation_skipped", asset_class=self.asset_class, trade_id=trade["trade_id"], exc_info=True)
-            return None
+    def _skip_failed_valuation(self, trade):
+        return SkipFailedValuation(self.log, self.asset_class, trade["trade_id"])
 
     def _valuation(self, trade, fair_value, unrealized_pnl=0.0, realized_pnl=0.0):
         """Valuation event - contract with blotter-service and frontend, keep field names"""
@@ -441,12 +473,7 @@ class OptionsPnLService(PnLService):
         """Realized PnL at the model price on settlement (one cycle after close); close_price is not used.
         Trades without market data stay unsettled and are retried next cycle.
         """
-        trades = self.valuation_engine.get_closed_trades(self.asset_class)
-        for trade, market_data in self._with_market_data(trades):
-            quote = self._quote_or_skip(market_data, trade)
-            if quote is not None:
-                realized_pnl = self.calculate_pnl(trade, quote.reference_price)
-                yield self._valuation(trade, quote.fair_value, realized_pnl=realized_pnl)
+        yield from self._closed_at_market(self.valuation_engine.get_closed_trades(self.asset_class))
 
     def trade_multiplier(self, trade):
         return trade.get("contract_size") or self.multiplier
@@ -591,8 +618,8 @@ class InterestRateSwapPnLService(PnLService):
     def iter_active(self):
         trades = self.valuation_engine.get_active_trades(self.asset_class)
         for trade, curves in self._with_changed_market_data(trades):
-            quote = self._quote_or_skip(curves, trade)
-            if quote is not None:
+            with self._skip_failed_valuation(trade):
+                quote = self.quote(curves, trade)
                 yield {**self._valuation(trade, quote.fair_value, unrealized_pnl=round(quote.fair_value, 2)),
                        **quote.details}
 
@@ -602,8 +629,8 @@ class InterestRateSwapPnLService(PnLService):
         """
         trades = self.valuation_engine.get_closed_trades(self.asset_class)
         for trade, curves in self._with_market_data(trades):
-            quote = self._quote_or_skip(curves, trade)
-            if quote is not None:
+            with self._skip_failed_valuation(trade):
+                quote = self.quote(curves, trade)
                 yield {**self._valuation(trade, quote.fair_value, realized_pnl=round(quote.fair_value, 2)),
                        **quote.details}
 

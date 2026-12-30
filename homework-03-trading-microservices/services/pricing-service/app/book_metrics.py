@@ -1,8 +1,6 @@
 """Rolling alpha / beta of each book against the benchmark index (book level, not per trade)"""
-from bisect import bisect_right
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from itertools import groupby
 import threading
 
 import structlog
@@ -35,25 +33,33 @@ def book_returns(previous_trades, current_trades):
     }
 
 
-def historical_observations(ticks, valuations):
-    """Replays stored history as the live cycle would have seen it, keeping only two snapshots in memory.
-    ticks: ascending [(received_at, spot)]; valuations: iterable ascending by time of (valuation_time, trade_id, book_id, unrealized_pnl, fair_value).
-    A trade's state at a tick = its first valuation after that tick (and before the next one).
+def historical_observations(ticks, valuations, round_window):
+    """Replays stored history like the live cycle: trade state is merged over cycles, so a trade keeps its last
+    valuation until the next one (no valuation at a tick = unchanged, not missing).
+    ticks: ascending [(received_at, spot)]; valuations: iterable ascending by time of
+    (valuation_time, trade_id, book_id, unrealized_pnl, fair_value, valuation_status).
+    State at a tick = valuations up to `round_window` after it (the cycle that saw the tick); SETTLED drops the trade.
+    Trades enter at their first valuation from the first tick on, so ones never valued in that span are ignored.
     Yields (book_id, book_return, benchmark_return, observed_at ISO), oldest first"""
-    tick_times = [received_at for received_at, _ in ticks]
-    previous_index, previous = None, {}
-    for index, rows in groupby(valuations, key=lambda row: bisect_right(tick_times, row[0]) - 1):
-        if index < 0:
-            continue
-        current = {}
-        for _, trade_id, book_id, unrealized_pnl, fair_value in rows:
-            current.setdefault(trade_id, (book_id, unrealized_pnl, abs(fair_value)))
-        if previous_index == index - 1:
-            benchmark_return = calculate_return(ticks[index - 1][1], ticks[index][1])
-            observed_at = tick_times[index].isoformat()
+    valuations = iter(valuations)
+    pending = next(valuations, None)
+    state, previous = {}, None
+    for index, (received_at, spot) in enumerate(ticks):
+        cutoff = received_at + round_window
+        while pending is not None and pending[0] < cutoff:
+            _, trade_id, book_id, unrealized_pnl, fair_value, status = pending
+            if status == "SETTLED":
+                state.pop(trade_id, None)
+            else:
+                state[trade_id] = (book_id, unrealized_pnl, abs(fair_value))
+            pending = next(valuations, None)
+        current = dict(state)
+        if previous is not None:
+            benchmark_return = calculate_return(ticks[index - 1][1], spot)
+            observed_at = received_at.isoformat()
             for book_id, book_return in book_returns(previous, current).items():
                 yield book_id, book_return, benchmark_return, observed_at
-        previous_index, previous = index, current
+        previous = current
 
 
 class RollingAlphaBeta:
@@ -146,9 +152,9 @@ class BookMetrics:
         ticks = self.valuation_engine.get_benchmark_history(self.benchmark_symbol, self.benchmark_source, before, self.window + 1)
         if len(ticks) < 2:
             return
-        valuations = self.valuation_engine.get_valuation_history([received_at for received_at, _ in ticks], timedelta(seconds=HISTORY_ROUND_WINDOW), before)
+        valuations = self.valuation_engine.get_valuation_history(ticks[0][0], before)
         history = {}
-        for book_id, book_return, benchmark_return, observed_at in historical_observations(ticks, valuations):
+        for book_id, book_return, benchmark_return, observed_at in historical_observations(ticks, valuations, timedelta(seconds=HISTORY_ROUND_WINDOW)):
             book = history.get(book_id)
             if book is None:
                 book = history[book_id] = RollingAlphaBeta(self.window)

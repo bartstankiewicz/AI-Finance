@@ -1,11 +1,16 @@
 import json
 import random
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 import structlog
 from config import GET_ACTIVE_TRADES_URL, MARKET_DATA_SOURCE
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class BlotterUnavailable(Exception):
+    """blotter-service could not be reached to look up a trade"""
 
 
 def _active_trades_url(limit):
@@ -36,6 +41,17 @@ class TradeGeneratorBlotterClient:
         except Exception:
             self.log.exception("error_fetching_active_trades")
             return self.trade_cache
+
+    def get_trade(self, trade_id):
+        """One trade of any status from blotter-service, or None if unknown; raises BlotterUnavailable on transport error"""
+        parts = urlsplit(GET_ACTIVE_TRADES_URL)
+        url = urlunsplit(parts._replace(query=urlencode({"trade_id": trade_id})))
+        try:
+            with opener.open(urllib.request.Request(url), timeout=5) as response:
+                trades = json.loads(response.read().decode()).get("trades", [])
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            raise BlotterUnavailable(f"blotter-service unreachable: {exc}") from exc
+        return trades[0] if trades else None
 
     def get_random_active_trade(self):
         """Pick a random ACTIVE trade to close, or None if there are none"""

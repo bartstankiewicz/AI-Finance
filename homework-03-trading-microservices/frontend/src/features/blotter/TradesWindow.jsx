@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import ColumnSettings from '../../components/ColumnSettings.jsx'
 import DataTable from '../../components/DataTable.jsx'
+import Notice from '../../components/Notice.jsx'
 import Pagination, { pageCountOf } from '../../components/Pagination.jsx'
 import PopupWindow from '../../components/PopupWindow.jsx'
 import QueryNotice from '../../components/QueryNotice.jsx'
@@ -15,6 +16,7 @@ import { getTrades } from '../../api/blotter.js'
 import { ASSET_CLASSES } from '../../constants.js'
 import { formatDateTime, formatNumber, shortId } from '../../utils/format.js'
 import { curveLabel } from '../market-data/rateCurves.js'
+import useCloseTrade from './useCloseTrade.js'
 import './TradesWindow.scss'
 
 const TRADES_POLL_MS = 5000 // only to pick up new/closed trades - values are overlaid live from SSE
@@ -28,7 +30,7 @@ const TABS = [
   { key: 'ALL', label: 'All' },
 ]
 
-const OPEN_COLUMNS = ['watched', 'trade_date', 'book_id', 'asset_class', 'symbol', 'side', 'quantity', 'trade_price', 'trade_currency', 'status', 'fair_value', 'unrealized_pnl', 'total_pnl', 'details']
+const OPEN_COLUMNS = ['watched', 'trade_date', 'book_id', 'asset_class', 'symbol', 'side', 'quantity', 'trade_price', 'trade_currency', 'status', 'fair_value', 'unrealized_pnl', 'total_pnl', 'close', 'details']
 const DEFAULT_COLUMNS = {
   ACTIVE: OPEN_COLUMNS,
   HISTORY: ['watched', 'closed_at', 'book_id', 'asset_class', 'symbol', 'side', 'quantity', 'trade_price', 'close_price', 'realized_pnl', 'close_reason', 'settlement', 'details'],
@@ -179,6 +181,11 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onOpenTra
     return ids.length ? getTrades({ limit: ids.length, book_id: bookId, trade_id: ids }) : Promise.resolve([])
   }, [tab, bookId, limit, status, watchedIds])
   const trades = usePolling(fetchTrades, TRADES_POLL_MS)
+  const { closes, close } = useCloseTrade(trades.reload)
+  const handleClose = useCallback((row, win) => {
+    if (!win.confirm(`Close ${row.side} ${row.quantity} ${row.symbol}? Unrealized PnL becomes realized at the current market price.`)) return
+    close(row.trade_id)
+  }, [close])
 
   const watchSet = useMemo(() => new Set(watchlist), [watchlist])
   const rows = useTradeRows(trades.data ?? [], live.byTrade, watchSet)
@@ -233,6 +240,23 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onOpenTra
       { key: 'close_reason', label: 'Close Reason', sortable: true },
       { key: 'settlement', label: 'Settlement', sortable: true, className: settlementClass },
       {
+        key: 'close',
+        label: 'Close',
+        render: (row) => {
+          if (row.status !== 'ACTIVE') return null
+          const state = closes[row.trade_id]
+          return (
+            <button
+              className="btn btn--danger"
+              disabled={state?.pending}
+              onClick={(e) => handleClose(row, e.currentTarget.ownerDocument.defaultView)}
+            >
+              {state?.pending ? 'Closing…' : state?.error ? 'Retry' : 'Close'}
+            </button>
+          )
+        },
+      },
+      {
         key: 'details',
         label: 'Details',
         render: (row) => (
@@ -240,7 +264,7 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onOpenTra
         ),
       },
     ]
-  }, [isLive, bookNamesId, onToggleWatch, onOpenTrade])
+  }, [isLive, bookNamesId, onToggleWatch, onOpenTrade, closes, handleClose])
 
   const layout = useColumnLayout(storageKey, columns, DEFAULT_COLUMNS[tab], DEFAULT_PINNED)
   const view = useTableView(storageKey, layout.columns, rows, DEFAULT_SORT)
@@ -285,6 +309,9 @@ function TradesTable({ tab, bookId, limit, bookNames, live, watchlist, onOpenTra
         <ColumnSettings layout={layout} />
       </div>
       <QueryNotice what="trades" service="Blotter Service" error={trades.error} updatedAt={trades.updatedAt} />
+      {Object.entries(closes).filter(([, state]) => state.error).map(([tradeId, state]) => (
+        <Notice key={tradeId} tone="error" title={`Close of ${shortId(tradeId)} failed`}>{state.error}</Notice>
+      ))}
       <DataTable
         compact={compact}
         columns={layout.columns}
