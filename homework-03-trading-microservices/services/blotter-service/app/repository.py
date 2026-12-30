@@ -66,6 +66,7 @@ class BlotterRepository:
                     "book_id": book_id,
                     "name": book.name,
                     "expected_asset_class": book.expected_asset_class,
+                    "is_active": book.is_active,
                     "active_trades": int(active_trades_map.get(str(book.book_id), 0)),
                     "realized_pnl": float(pnl.realized_pnl) if pnl else 0.0,
                     "unrealized_pnl": float(pnl.unrealized_pnl) if pnl else 0.0,

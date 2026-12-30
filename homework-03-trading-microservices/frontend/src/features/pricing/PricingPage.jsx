@@ -3,23 +3,20 @@ import ColumnSettings from '../../components/ColumnSettings.jsx'
 import DataTable from '../../components/DataTable.jsx'
 import KpiCard from '../../components/KpiCard.jsx'
 import Pagination, { pageCountOf } from '../../components/Pagination.jsx'
-import QueryNotice from '../../components/QueryNotice.jsx'
 import StreamNotice from '../../components/StreamNotice.jsx'
 import StreamStatusBadge from '../../components/StreamStatusBadge.jsx'
 import { NoMatches } from '../../components/TableFilters.jsx'
 import { getBooks } from '../../api/books.js'
-import { getBookMetrics, getTradeValuations } from '../../api/pricing.js'
+import { getTradeValuations } from '../../api/pricing.js'
 import useColumnLayout from '../../hooks/useColumnLayout.js'
 import usePolling from '../../hooks/usePolling.js'
 import useTableView from '../../hooks/useTableView.js'
 import useValuationStatus from '../../hooks/useValuationStatus.js'
-import { formatAge, formatAlpha, formatDateTime, formatNumber, formatTime, parseTimestamp, shortId } from '../../utils/format.js'
+import { formatAge, formatDateTime, formatNumber, formatTime, parseTimestamp, shortId } from '../../utils/format.js'
 import { curveLabel } from '../market-data/rateCurves.js'
 import useValuationStream from './useValuationStream.js'
 import './PricingPage.scss'
 
-// Half of TICK_INTERVAL - book metrics change once per tick round
-const BOOK_METRICS_POLL_MS = 5000
 // Age is re-evaluated between stream events
 const NOW_REFRESH_MS = 1000
 const PAGE_SIZE = 25
@@ -27,7 +24,7 @@ const PAGE_SIZE = 25
 const STREAM_STORAGE_KEY = 'pricing.valuations'
 const STREAM_DEFAULT_COLUMNS = [
   'symbol', 'trade_id', 'book', 'asset_class', 'fair_value', 'unrealized_pnl', 'realized_pnl', 'pnl_impact',
-  'last_pnl_change', 'changes_per_min', 'alpha', 'beta', 'status', 'created_at', 'age',
+  'last_pnl_change', 'changes_per_min', 'status', 'created_at',
 ]
 const STREAM_DEFAULT_PINNED = ['symbol']
 
@@ -57,17 +54,15 @@ const streamColumns = (onSearch) => [
   { key: 'par_rate', label: 'Par Rate', format: formatRatePct, className: staleClass, sortable: true, numeric: true },
   { key: 'discount_curve', label: 'Discount Curve', format: (v) => curveLabel(null, v), value: (row) => curveLabel(null, row.discount_curve) ?? '', sortable: true, filter: 'text' },
   { key: 'forward_curve', label: 'Forward Curve', format: (v) => curveLabel(null, v), value: (row) => curveLabel(null, row.forward_curve) ?? '', sortable: true, filter: 'text' },
-  { key: 'unrealized_pnl', label: 'Unrealized PnL', format: formatNumber, className: (row) => staleClass(row) ?? pnlClass(row.unrealized_pnl), sortable: true, numeric: true },
-  { key: 'realized_pnl', label: 'Realized PnL', format: formatNumber, className: (row) => pnlClass(row.realized_pnl), sortable: true, numeric: true },
+  { key: 'unrealized_pnl', label: 'Unrealized', format: formatNumber, className: (row) => staleClass(row) ?? pnlClass(row.unrealized_pnl), sortable: true, numeric: true },
+  { key: 'realized_pnl', label: 'Realized', format: formatNumber, className: (row) => pnlClass(row.realized_pnl), sortable: true, numeric: true },
   { key: 'total_pnl', label: 'Total PnL', format: formatNumber, className: (row) => staleClass(row) ?? pnlClass(row.total_pnl), sortable: true, numeric: true },
   // Colored by the sign of the trade's PnL: gain or loss contribution
-  { key: 'pnl_impact', label: 'Book PnL Share', format: formatPercent, className: (row) => pnlClass(row.total_pnl), sortable: true, numeric: true },
+  { key: 'pnl_impact', label: 'PnL Share', format: formatPercent, className: (row) => pnlClass(row.total_pnl), sortable: true, numeric: true },
   { key: 'last_pnl_change', label: 'Last Δ PnL', format: formatNumber, className: (row) => pnlClass(row.last_pnl_change), sortable: true, numeric: true },
   { key: 'changes', label: 'Changes', sortable: true, numeric: true },
   { key: 'changes_per_min', label: 'Changes/min', format: (v) => formatNumber(v, 1), sortable: true, numeric: true },
-  { key: 'alpha', label: 'Book Alpha', format: formatAlpha, sortable: true, numeric: true },
-  { key: 'beta', label: 'Book Beta', format: (v) => formatNumber(v, 3), sortable: true, numeric: true },
-  { key: 'status', label: 'Valuation Status', className: staleClass, sortable: true, filter: 'prefix' },
+  { key: 'status', label: 'Status', className: staleClass, sortable: true, filter: 'prefix' },
   { key: 'created_at', label: 'Updated At', format: formatTime, sortable: true },
   { key: 'age', label: 'Age', format: formatAge, className: staleClass, sortable: true, numeric: true },
   { key: 'currency', label: 'Ccy', sortable: true },
@@ -95,16 +90,6 @@ function toStreamRows(byTrade, bookNames, now, statusOf) {
 
 const topBy = (rows, key) => rows.reduce((best, row) => (!best || row[key] > best[key] ? row : best), null)
 
-const BOOK_METRICS_COLUMNS = [
-  { key: 'name', label: 'Book' },
-  { key: 'book_id', label: 'Book ID', format: shortId },
-  { key: 'alpha', label: 'Alpha', format: formatAlpha, numeric: true },
-  { key: 'beta', label: 'Beta', format: (v) => formatNumber(v, 3), numeric: true },
-  // Dev aid: alpha/beta stay empty until the window (ALPHA_BETA_WINDOW = 100) is full
-  { key: 'observations', label: 'Observations', format: (v) => `${v} / 100`, numeric: true },
-  { key: 'updated_at', label: 'Updated', format: formatDateTime },
-]
-
 const SEARCH_COLUMNS = [
   { key: 'asset_class', label: 'Asset Class' },
   { key: 'trade_id', label: 'Trade ID', format: shortId },
@@ -125,7 +110,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export default function PricingPage() {
   const { byTrade, status, lastEventAt } = useValuationStream()
   const statusOf = useValuationStatus()
-  const metrics = usePolling(getBookMetrics, BOOK_METRICS_POLL_MS)
   const books = usePolling(getBooks)
   const [tradeId, setTradeId] = useState('')
   const [results, setResults] = useState(null)
@@ -178,10 +162,6 @@ export default function PricingPage() {
   const mostActive = topBy(streamRows, 'changes_per_min')
   const topImpact = topBy(streamRows, 'pnl_impact')
 
-  const bookMetrics = (metrics.data?.book_metrics ?? [])
-    .map((row) => ({ ...row, name: bookNames[row.book_id] }))
-    .sort((a, b) => (a.name ?? a.book_id).localeCompare(b.name ?? b.book_id))
-
   return (
     <>
       <StreamNotice
@@ -214,6 +194,7 @@ export default function PricingPage() {
           <ColumnSettings layout={layout} />
         </div>
         <DataTable
+          compact
           columns={layout.columns}
           rows={pageRows}
           rowKey="trade_id"
@@ -233,18 +214,6 @@ export default function PricingPage() {
               : status === 'RECONNECTING' ? 'Valuation stream unavailable – no valuations to show.'
                 : 'No valuations yet – they appear once there are active trades (start the generator in Trade Generation).'
           }
-        />
-      </section>
-
-      <section className="section">
-        <h2>Book risk metrics</h2>
-        <QueryNotice what="book risk metrics" service="Pricing Service" error={metrics.error} updatedAt={metrics.updatedAt} />
-        <DataTable
-          columns={BOOK_METRICS_COLUMNS}
-          rows={bookMetrics}
-          rowKey="book_id"
-          loading={metrics.loading}
-          emptyMessage={metrics.error ? 'Book risk metrics unavailable' : 'No book risk metrics yet – books need active trades'}
         />
       </section>
 
